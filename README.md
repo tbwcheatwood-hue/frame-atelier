@@ -407,6 +407,7 @@ frame-atelier/
 │   ├── test_lora.py           # LoRA discovery and ComfyUI node wiring
 │   ├── test_versions.py       # Snapshot store, cap and restore
 │   ├── test_enhance.py        # Clip upscale, interpolation, validation and naming
+│   ├── test_gen_ui.py         # Queue tab enhance controls with a stub queue and real clip
 │   ├── test_video_batch.py    # Batched video-layer decode and cache bounds
 │   ├── test_model.py          # Schema, migration, packaging, history, autosave
 │   ├── test_render.py         # Cache, blend modes, effects, presets, FFmpeg
