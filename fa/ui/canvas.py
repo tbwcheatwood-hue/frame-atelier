@@ -1,15 +1,12 @@
-"""Canvas viewport, guides, timeline, layer graph and polygon mask pad."""
+"""Canvas viewport, guides, timeline and polygon mask pad."""
 
 from __future__ import annotations
 
 import math
-from pathlib import Path
 
 from PySide6.QtCore import QPoint, QPointF, QRect, QRectF, QSize, Qt, Signal
-from PySide6.QtGui import QColor, QFont, QPainter, QPen, QPixmap, QPolygon, QPolygonF
+from PySide6.QtGui import QColor, QFont, QPainter, QPen, QPixmap, QPolygon
 from PySide6.QtWidgets import QWidget
-
-from fa.contracts import LAYER_DEFAULTS
 
 
 class Timeline(QWidget):
@@ -67,49 +64,6 @@ class Timeline(QWidget):
         painter.drawLine(x, 19, x, self.height() - 3)
         painter.setBrush(QColor("#ffcf76"))
         painter.drawPolygon(QPolygon([QPoint(x - 5, 19), QPoint(x + 5, 19), QPoint(x, 25)]))
-        painter.end()
-
-
-class Graph(QWidget):
-    """Small diagram of the current compositing order."""
-
-    def __init__(self):
-        super().__init__()
-        self.setMinimumHeight(149)
-        self.nodes = []
-        self.setToolTip("Current layer order, back to front.")
-        self.setAccessibleName("Layer compositing order")
-
-    def paintEvent(self, _):
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        painter.fillRect(self.rect(), QColor("#0d171d"))
-        for x in range(10, self.width(), 13):
-            for y in range(9, self.height(), 13):
-                painter.setPen(QColor("#253840"))
-                painter.drawPoint(x, y)
-        nodes = self.nodes
-        if not nodes:
-            painter.end()
-            return
-        width = self.width()
-        box_w = max(68, min(126, width // 2 - 8))
-        nodes = nodes[-4:]
-        for index, name in enumerate(nodes):
-            y = 12 + index * 29
-            painter.setPen(QPen(QColor("#4f8c96"), 1.2))
-            painter.drawLine(10 + box_w, y + 10, width - 69, 61)
-            painter.setBrush(QColor("#1b3039"))
-            painter.setPen(QColor("#53727d"))
-            painter.drawRoundedRect(10, y, box_w, 22, 5, 5)
-            painter.setPen(QColor("#eeeee3"))
-            painter.drawText(QRect(15, y, box_w - 9, 22), Qt.AlignmentFlag.AlignVCenter,
-                             painter.fontMetrics().elidedText(name, Qt.TextElideMode.ElideRight, box_w - 9))
-        painter.setBrush(QColor("#684e2a"))
-        painter.setPen(QColor("#eab967"))
-        painter.drawRoundedRect(width - 70, 49, 62, 25, 5, 5)
-        painter.setPen(QColor("#ffebc9"))
-        painter.drawText(QRect(width - 70, 49, 62, 25), Qt.AlignmentFlag.AlignCenter, "Output")
         painter.end()
 
 
@@ -464,18 +418,24 @@ class CanvasView(QWidget):
             event.acceptProposedAction()
 
     def keyPressEvent(self, event):
-        if event.key() == Qt.Key.Key_Space:
+        if event.key() == Qt.Key.Key_Space and not event.isAutoRepeat():
             self._space = True
             self.setCursor(Qt.CursorShape.OpenHandCursor)
             return
         super().keyPressEvent(event)
 
     def keyReleaseEvent(self, event):
-        if event.key() == Qt.Key.Key_Space:
+        if event.key() == Qt.Key.Key_Space and not event.isAutoRepeat():
             self._space = False
             self.unsetCursor()
             return
         super().keyReleaseEvent(event)
+
+    def focusOutEvent(self, event):
+        # Space must not stay stuck when focus moves to a prompt or search box.
+        self._space = False
+        self.unsetCursor()
+        super().focusOutEvent(event)
 
     def sizeHint(self):
         return QSize(854, 480)

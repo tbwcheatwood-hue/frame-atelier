@@ -236,6 +236,15 @@ class ExtendedModelTests(unittest.TestCase):
         self.assertTrue(session.can_undo)
         self.assertTrue(session.can_redo)
 
+    def test_session_sync_recomputes_dirty_against_saved_state(self):
+        document = self.extended()
+        session = StudioSession(document)
+        changed = copy.deepcopy(document)
+        changed["layers"][2]["x"] = 2.0
+        self.assertTrue(session.sync(changed))
+        self.assertFalse(session.sync(document))
+        self.assertEqual(session.project["layers"][2]["x"], 0)
+
     def test_autosave_recovery(self):
         document = self.extended()
         autosave = Autosave(directory=self.directory / "autosave", interval=0)

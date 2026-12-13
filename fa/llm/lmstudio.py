@@ -106,15 +106,19 @@ class LMStudioClient:
         except (TypeError, ValueError):
             return 120.0
 
+    def _management_timeout(self) -> float:
+        """Model listing and unload must never wait on a chat-sized timeout."""
+        return min(self._timeout(), 10.0)
+
     # -- models ---------------------------------------------------------
     def _models_response(self) -> tuple[list[dict], int, bytes]:
         status, payload, raw = http_json(self.base_url + "/v1/models",
                                          headers=self._headers(),
-                                         timeout=self._timeout())
+                                         timeout=self._management_timeout())
         if status in (404, 405):
             status, payload, raw = http_json(self.base_url + "/api/v1/models",
                                              headers=self._headers(),
-                                             timeout=self._timeout())
+                                             timeout=self._management_timeout())
         if status != 200 or not isinstance(payload, dict):
             raise LLMError(f"LM Studio models endpoint returned HTTP {status}: {_short(raw)}")
         models: list[dict] = []
@@ -152,7 +156,7 @@ class LMStudioClient:
         """Return LM Studio's native model inventory (includes loaded instances)."""
         status, payload, raw = http_json(
             self.base_url + "/api/v1/models", headers=self._headers(),
-            timeout=self._timeout())
+            timeout=self._management_timeout())
         if status != 200 or not isinstance(payload, dict):
             raise LLMError(
                 f"LM Studio native model list returned HTTP {status}: {_short(raw)}")
@@ -223,7 +227,7 @@ class LMStudioClient:
             status, parsed, raw = http_json(
                 self.base_url + "/api/v1/models/unload",
                 json.dumps({"instance_id": instance_id}).encode("utf-8"),
-                self._headers(), timeout=self._timeout())
+                self._headers(), timeout=self._management_timeout())
             if status not in (200, 204):
                 raise LLMError(
                     f"LM Studio could not unload {instance_id}: HTTP {status} {_short(raw)}")

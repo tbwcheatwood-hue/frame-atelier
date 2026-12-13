@@ -1,4 +1,4 @@
-"""LM Studio dock: local text workflows with streaming and VRAM handoff."""
+"""LM Studio drawer: local text workflows with streaming and VRAM handoff."""
 
 from __future__ import annotations
 
@@ -8,7 +8,8 @@ from copy import deepcopy
 from PySide6.QtCore import QObject, Qt, QTimer, Signal
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDoubleSpinBox, QFormLayout,
                                QFrame, QHBoxLayout, QLabel, QLineEdit, QPlainTextEdit,
-                               QPushButton, QSpinBox, QVBoxLayout)
+                               QPushButton, QScrollArea, QSpinBox, QToolButton, QVBoxLayout,
+                               QWidget)
 
 from fa.config import AppConfig
 from fa.contracts import LLMConfig
@@ -37,6 +38,7 @@ class LLMPanel(QFrame):
         self._job_id = None
         self._emitted: set[str] = set()
         self._project = None
+        self._aspect = None
         self._executor = concurrent.futures.ThreadPoolExecutor(
             max_workers=2, thread_name_prefix="fa-llm-ui")
         self.bridge = _Bridge(self)
@@ -53,51 +55,26 @@ class LLMPanel(QFrame):
 
     # -- layout ---------------------------------------------------------
     def _build(self):
-        layout = QVBoxLayout(self)
-        layout.addWidget(QLabel("AI TEXT · LM STUDIO"))
-        server = QHBoxLayout()
-        self.base_url = QLineEdit("http://127.0.0.1:1234")
-        self.base_url.setPlaceholderText("http://127.0.0.1:1234")
-        self.token = QLineEdit()
-        self.token.setEchoMode(QLineEdit.EchoMode.Password)
-        self.token.setPlaceholderText("Optional API token")
-        self.test_button = QPushButton("Test / Refresh Models")
-        self.test_button.clicked.connect(self.test_and_refresh)
-        self.unload_button = QPushButton("Unload Model (Free VRAM)")
-        self.unload_button.clicked.connect(self.unload_model)
-        server.addWidget(QLabel("URL"))
-        server.addWidget(self.base_url, 1)
-        server.addWidget(self.token)
-        layout.addLayout(server)
-        layout.addWidget(self.test_button)
-        layout.addWidget(self.unload_button)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        content = QWidget()
+        layout = QVBoxLayout(content)
+        layout.setContentsMargins(10, 10, 10, 10)
+        layout.setSpacing(8)
+        scroll.setWidget(content)
+        outer.addWidget(scroll)
+        title = QLabel("AI TEXT · LM STUDIO")
+        title.setObjectName("sectiontitle")
+        layout.addWidget(title)
 
         form = QFormLayout()
-        self.model = QComboBox()
-        self.model.setEditable(True)
-        form.addRow("Model", self.model)
-        self.temperature = QDoubleSpinBox()
-        self.temperature.setRange(0, 2)
-        self.temperature.setSingleStep(.05)
-        self.temperature.setValue(.7)
-        self.max_tokens = QSpinBox()
-        self.max_tokens.setRange(16, 32768)
-        self.max_tokens.setValue(512)
-        sampling = QHBoxLayout()
-        sampling.addWidget(QLabel("Temp"))
-        sampling.addWidget(self.temperature)
-        sampling.addWidget(QLabel("Max tokens"))
-        sampling.addWidget(self.max_tokens)
-        form.addRow("Sampling", sampling)
-        self.streaming = QCheckBox("Stream")
-        self.streaming.setChecked(True)
-        self.unload_before = QCheckBox("Unload LM Studio before T2I/T2V")
-        self.unload_before.setChecked(True)
-        self.unload_before.toggled.connect(self._persist_unload_toggle)
-        flags = QHBoxLayout()
-        flags.addWidget(self.streaming)
-        flags.addWidget(self.unload_before)
-        form.addRow(flags)
+        form.setContentsMargins(0, 0, 0, 0)
+        form.setVerticalSpacing(6)
+        form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
         self.workflow = QComboBox()
         for label, workflow, mode in (
                 ("Prompt Enhancer · Image", "prompt_enhancer", "image"),
@@ -111,33 +88,99 @@ class LLMPanel(QFrame):
         self.style = QComboBox()
         self.style.addItems(list(TITLE_STYLES))
         form.addRow("Copy style", self.style)
+        self.model = QComboBox()
+        self.model.setEditable(True)
+        self.model.setPlaceholderText("Choose a local model")
+        form.addRow("Model", self.model)
         layout.addLayout(form)
+
+        self.test_button = QPushButton("Test / Refresh Models")
+        self.test_button.clicked.connect(self.test_and_refresh)
+        layout.addWidget(self.test_button)
 
         self.input = QPlainTextEdit()
         self.input.setPlaceholderText("Rough idea, title brief, scene concept or repo query…")
-        self.input.setMaximumHeight(84)
+        self.input.setMaximumHeight(86)
         layout.addWidget(self.input)
         controls = QHBoxLayout()
+        controls.setSpacing(6)
         self.run_button = QPushButton("Run")
         self.run_button.setObjectName("primary")
         self.run_button.clicked.connect(self.run_workflow)
         self.cancel_button = QPushButton("Cancel")
         self.cancel_button.setEnabled(False)
         self.cancel_button.clicked.connect(self.cancel)
-        self.save_button = QPushButton("Save Settings")
-        self.save_button.clicked.connect(self.save_config)
-        controls.addWidget(self.run_button)
-        controls.addWidget(self.cancel_button)
-        controls.addWidget(self.save_button)
+        controls.addWidget(self.run_button, 1)
+        controls.addWidget(self.cancel_button, 1)
         layout.addLayout(controls)
         self.output = QPlainTextEdit()
         self.output.setReadOnly(True)
         self.output.setPlaceholderText("Streaming output appears here.")
+        self.output.setMinimumHeight(140)
         layout.addWidget(self.output, 1)
         self.status = QLabel("LM Studio is optional; start it locally to generate text.")
         self.status.setObjectName("scene")
         self.status.setWordWrap(True)
         layout.addWidget(self.status)
+
+        self.advanced_toggle = QToolButton()
+        self.advanced_toggle.setText("Advanced · server, sampling, VRAM")
+        self.advanced_toggle.setCheckable(True)
+        self.advanced_toggle.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
+        self.advanced_toggle.setArrowType(Qt.ArrowType.RightArrow)
+        self.advanced_toggle.toggled.connect(self._toggle_advanced)
+        layout.addWidget(self.advanced_toggle)
+
+        self.advanced = QFrame()
+        advanced = QVBoxLayout(self.advanced)
+        advanced.setContentsMargins(0, 0, 0, 0)
+        advanced.setSpacing(6)
+        server = QFormLayout()
+        server.setContentsMargins(0, 0, 0, 0)
+        server.setVerticalSpacing(6)
+        server.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
+        self.base_url = QLineEdit("http://127.0.0.1:1234")
+        self.base_url.setPlaceholderText("http://127.0.0.1:1234")
+        self.token = QLineEdit()
+        self.token.setEchoMode(QLineEdit.EchoMode.Password)
+        self.token.setPlaceholderText("Optional API token")
+        server.addRow("Server", self.base_url)
+        server.addRow("Token", self.token)
+        self.temperature = QDoubleSpinBox()
+        self.temperature.setRange(0, 2)
+        self.temperature.setSingleStep(.05)
+        self.temperature.setValue(.7)
+        self.max_tokens = QSpinBox()
+        self.max_tokens.setRange(16, 32768)
+        self.max_tokens.setValue(512)
+        sampling = QHBoxLayout()
+        sampling.addWidget(QLabel("Temp"))
+        sampling.addWidget(self.temperature)
+        sampling.addWidget(QLabel("Max"))
+        sampling.addWidget(self.max_tokens)
+        server.addRow("Sampling", sampling)
+        self.streaming = QCheckBox("Stream tokens")
+        self.streaming.setChecked(True)
+        self.unload_before = QCheckBox("Unload before T2I/T2V")
+        self.unload_before.setChecked(True)
+        self.unload_before.toggled.connect(self._persist_unload_toggle)
+        server.addRow(self.streaming)
+        server.addRow(self.unload_before)
+        advanced.addLayout(server)
+        self.unload_button = QPushButton("Unload Model (Free VRAM)")
+        self.unload_button.clicked.connect(self.unload_model)
+        advanced.addWidget(self.unload_button)
+        self.save_button = QPushButton("Save AI Text Settings")
+        self.save_button.clicked.connect(self.save_config)
+        advanced.addWidget(self.save_button)
+        self.advanced.hide()
+        layout.addWidget(self.advanced)
+        layout.addStretch(1)
+
+    def _toggle_advanced(self, checked):
+        self.advanced.setVisible(bool(checked))
+        self.advanced_toggle.setArrowType(
+            Qt.ArrowType.DownArrow if checked else Qt.ArrowType.RightArrow)
 
     def _workflow_changed(self):
         workflow, _ = self.workflow.currentData() or ("prompt_enhancer", "image")
@@ -158,6 +201,8 @@ class LLMPanel(QFrame):
                 self.model.addItem(config.model)
                 index = self.model.findText(config.model)
             self.model.setCurrentIndex(index)
+        else:
+            self.model.setCurrentText("")
 
     def current_config(self) -> LLMConfig:
         config = self.config.llm_config()
@@ -182,8 +227,15 @@ class LLMPanel(QFrame):
         self.status.setText("LM Studio settings saved.")
         self.statusMessage.emit("LM Studio settings saved.")
 
-    def set_project(self, project):
+    def set_project(self, project, aspect=None):
         self._project = project
+        self._aspect = aspect
+
+    def _scene_project(self):
+        project = deepcopy(self._project or {})
+        if self._aspect:
+            project["aspect"] = self._aspect
+        return project
 
     def _persist_unload_toggle(self, value):
         config = self.config.llm_config()
@@ -202,7 +254,7 @@ class LLMPanel(QFrame):
         if workflow == "title_copy":
             return {"brief": text, "style": self.style.currentText(), "count": 3}
         if workflow == "scene_director":
-            return {"project": deepcopy(self._project or {})}
+            return {"project": self._scene_project()}
         if workflow == "repo_query":
             return {"concept": text}
         raise ValueError(f"Unknown workflow: {workflow!r}")
@@ -257,7 +309,13 @@ class LLMPanel(QFrame):
                                    "count": 3})
 
     def scene_director(self, project=None):
-        payload = {"project": deepcopy(project or self._project or {})}
+        if project is None:
+            scene = self._scene_project()
+        else:
+            scene = deepcopy(project)
+            if self._aspect:
+                scene["aspect"] = self._aspect
+        payload = {"project": scene}
         self.input.setPlainText("Art-direct the current scene.")
         self._start("scene_director", payload)
 
@@ -320,6 +378,8 @@ class LLMPanel(QFrame):
 
     # -- model management ----------------------------------------------
     def test_and_refresh(self):
+        if self._closed:
+            return
         config = self.current_config()
         self.save_config()
         self.test_button.setEnabled(False)
@@ -361,6 +421,8 @@ class LLMPanel(QFrame):
         self.statusMessage.emit(message)
 
     def unload_model(self):
+        if self._closed:
+            return
         config = self.current_config()
         self.save_config()
         self.unload_button.setEnabled(False)

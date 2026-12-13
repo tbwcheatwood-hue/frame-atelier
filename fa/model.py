@@ -18,11 +18,7 @@ import zipfile
 
 from fa.contracts import (
     BLEND_MODES,
-    EFFECT_DEFAULTS,
-    LAYER_KINDS,
     LOOP_MODES,
-    SCHEMA_VERSION,
-    normalize_effects,
     normalize_project,
 )
 
@@ -121,6 +117,8 @@ def _validate_video(layer, location):
     trim_out = _optional_number(layer, "trim_out", location)
     if trim_in is not None and trim_in < 0:
         _fail(location + "trim_in", "must not be negative")
+    if trim_out is not None and trim_out < 0:
+        _fail(location + "trim_out", "must not be negative")
     if trim_in is not None and trim_out is not None and trim_out <= trim_in:
         _fail(location + "trim_out", "must be greater than trim_in")
 
@@ -297,6 +295,7 @@ def save_project(project, path):
         raise ProjectError(f"could not serialize project: {exc}") from exc
     if len(raw) > MAX_PROJECT_BYTES:
         _fail("project", "document is too large")
+    path.parent.mkdir(parents=True, exist_ok=True)
     # Temporary file is on the same filesystem as the target for atomic replace.
     fd, tempname = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
     try:
@@ -334,7 +333,9 @@ def _by_id(project):
 def _ancestors(project, layer):
     by_id = _by_id(project)
     parent = layer.get("parent")
-    while parent is not None:
+    seen = set()
+    while parent is not None and parent not in seen:
+        seen.add(parent)
         group = by_id.get(parent)
         if group is None:
             return

@@ -126,6 +126,25 @@ class ProviderParsingTests(unittest.TestCase):
 
 
 class LocalLibraryTests(unittest.TestCase):
+    def test_first_search_does_not_wait_for_a_slow_large_index(self):
+        class SlowIndexProvider(LocalLibraryProvider):
+            def _index_worker(self, token, signature, stop):
+                self._publish(token, [])
+                stop.wait(2.0)
+                self._finish(token, signature, [])
+
+        with tempfile.TemporaryDirectory() as directory:
+            provider = SlowIndexProvider({
+                "local_folders": [directory],
+                "local_index_budget": 0.05,
+            })
+            started = time.monotonic()
+            result = provider.search("anything")
+            elapsed = time.monotonic() - started
+            provider.close()
+        self.assertLess(elapsed, 1.0)
+        self.assertTrue(result.has_more)
+
     def test_recursive_index_search_thumbnail_and_download(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory) / "library"

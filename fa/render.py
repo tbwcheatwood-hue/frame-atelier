@@ -21,11 +21,9 @@ from fa.contracts import (
     normalize_effects,
 )
 from fa.model import effective_visibility
-from fa.model import ProjectError
 
 MAX_SOURCE_PIXELS = 32_000_000
 _BG = (11, 23, 34)
-_ASPECT = 16 / 9
 _MAX_PIXELS = 4096 * 2160
 _MAX_SIDE = 4096
 _CACHE = 96 * 1024 * 1024
@@ -297,6 +295,7 @@ class Renderer:
         self._images.clear()
         self._sprites.clear()
         self._videos.clear()
+        self._video_info_cache.clear()
 
     def __enter__(self):
         return self
@@ -356,8 +355,7 @@ class Renderer:
         else:
             local = local % span
         local = max(0.0, local)
-        frame = round(local * fps)
-        key = ("video", signature, frame)
+        key = ("video", signature, round(trim_in + local, 6))
         cached = self._videos.get(key)
         if cached is not None:
             return key, cached
@@ -398,7 +396,13 @@ class Renderer:
             return None
         try:
             source = _signature(layer["path"])
-            mask = _signature(layer["mask_path"]) if layer.get("mask_path") else None
+            mask = None
+            if layer.get("mask_path"):
+                try:
+                    mask = _signature(layer["mask_path"])
+                except OSError:
+                    # A missing mask is recoverable: render the unmasked plate.
+                    mask = None
             key = ("image", source, mask)
             if (cached := self._images.get(key)) is not None:
                 return key, cached
@@ -408,13 +412,17 @@ class Renderer:
                 converted = ImageOps.exif_transpose(raw).convert("RGBA")
             converted.thumbnail((3840, 2160), Image.Resampling.LANCZOS)
             if mask is not None:
-                with Image.open(mask[0]) as raw:
-                    if raw.width * raw.height > MAX_SOURCE_PIXELS:
-                        return None
-                    alpha = raw.getchannel("A") if "A" in raw.getbands() else raw.convert("L")
-                    if alpha.size != converted.size:
-                        alpha = alpha.resize(converted.size, Image.Resampling.LANCZOS)
-                    converted.putalpha(ImageChops.multiply(converted.getchannel("A"), alpha))
+                try:
+                    with Image.open(mask[0]) as raw:
+                        if raw.width * raw.height > MAX_SOURCE_PIXELS:
+                            raise ValueError("mask is too large")
+                        alpha = raw.getchannel("A") if "A" in raw.getbands() else raw.convert("L")
+                        if alpha.size != converted.size:
+                            alpha = alpha.resize(converted.size, Image.Resampling.LANCZOS)
+                        converted.putalpha(ImageChops.multiply(converted.getchannel("A"), alpha))
+                except (OSError, ValueError, Image.DecompressionBombError):
+                    # A broken mask must not make an otherwise valid plate disappear.
+                    pass
             self._images.put(key, converted, converted.width * converted.height * 4)
             return key, converted
         except (OSError, TypeError, ValueError, Image.DecompressionBombError):
@@ -446,7 +454,7 @@ class Renderer:
         length = _number(project.get("duration", 10), 10, .01, 600)
         phase = _number(seconds, 0, 0, length) / length * math.tau
         camera = _number(project.get("camera", 1), 1, -5, 5)
-        shot_w = h * _ASPECT
+        shot_w = w
         for layer in project.get("layers", ()):
             if layer.get("kind") == "group":
                 continue
@@ -559,6 +567,10 @@ class Renderer:
         for layer in project.get("layers", ()):
             if layer.get("kind") == "group":
                 continue
+            if not effective_visibility(project, layer):
+                continue
+            if _number(layer.get("opacity", 1), 1, 0, 1) <= 0:
+                continue
             if layer.get("blend_mode", "normal") not in ("normal", None):
                 return True
             if _effects_signature(layer) != _effects_signature({}):
@@ -604,7 +616,7 @@ def export_still(project, path, width, height, time_seconds=0, *, supersample=1,
                  format=None, quality=95, backend="auto", cancel=None):
     """Render one frame at high resolution and atomically write PNG/WebP/JPEG."""
     out = Path(path).expanduser().absolute()
-    fmt = (format or out.suffix.lstrip(".") or "png").lower()
+    fmt = (format or out.suffix).lower().lstrip(".") or "png"
     if fmt not in ("png", "jpg", "jpeg", "webp"):
         raise ValueError("Still format must be PNG, WebP or JPEG.")
     w, h = int(width), int(height)

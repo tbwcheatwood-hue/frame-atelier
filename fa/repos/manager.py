@@ -77,8 +77,16 @@ class RepoManager:
                      if provider.name == name), None)
 
     def reconfigure(self, settings) -> None:
+        previous = self._providers
         self.settings = dict(settings or {})
         self._providers = self._build_providers()
+        for provider in previous:
+            close = getattr(provider, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:
+                    pass
         with self._lock:
             self._breakers.clear()
 
@@ -282,5 +290,9 @@ class RepoManager:
         with self._lock:
             self._breakers.clear()
         for provider in self._providers:
-            if hasattr(provider, "_index"):
-                provider._index = None
+            close = getattr(provider, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:
+                    pass

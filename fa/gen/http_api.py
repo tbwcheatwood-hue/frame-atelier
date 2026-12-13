@@ -144,7 +144,9 @@ class HttpApiBackend(GenerationBackend):
             "cfg_scale": float(request.cfg),
             "response_format": "b64_json",
         }
-        if request.mode == "i2i" and request.init_image:
+        if request.mode == "i2i":
+            if not request.init_image:
+                raise BackendError("Image-to-image needs a source image.")
             payload["image"] = "data:image/png;base64," + base64.b64encode(request.init_image).decode("ascii")
             payload["denoise"] = float(request.denoise)
         return payload

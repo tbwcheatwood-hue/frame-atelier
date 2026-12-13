@@ -8,7 +8,7 @@ from pathlib import Path
 
 from fa.contracts import GenRequest, GenResult, GenSettings
 
-from .base import BackendError, CancelledError, GenerationBackend
+from .base import BackendError, CancelledError, GenerationBackend, emit
 
 
 class DiffusersBackend(GenerationBackend):
@@ -52,8 +52,10 @@ class DiffusersBackend(GenerationBackend):
         model = request.model or settings.model or "runwayml/stable-diffusion-v1-5"
         device = "cuda" if torch.cuda.is_available() else "cpu"
         dtype = torch.float16 if device == "cuda" else torch.float32
-        progress({"status": "running", "progress": 0.05, "message": f"Loading {model}"})
+        emit(progress, status="running", progress=0.05, message=f"Loading {model}")
         try:
+            if request.mode == "i2i" and not request.init_image:
+                raise BackendError("Image-to-image needs a source image.")
             if request.mode == "i2i" and request.init_image:
                 from io import BytesIO
                 from PIL import Image
@@ -62,7 +64,7 @@ class DiffusersBackend(GenerationBackend):
                 image = image.resize((request.width, request.height))
                 generator = torch.Generator(device=device).manual_seed(
                     request.seed if request.seed >= 0 else torch.seed())
-                progress({"status": "running", "progress": 0.25, "message": "Denoising"})
+                emit(progress, status="running", progress=0.25, message="Denoising")
                 result = pipeline(prompt=request.prompt, negative_prompt=request.negative_prompt,
                                   image=image, strength=request.denoise, num_inference_steps=request.steps,
                                   guidance_scale=request.cfg, generator=generator)
@@ -70,17 +72,21 @@ class DiffusersBackend(GenerationBackend):
                 pipeline = AutoPipelineForText2Image.from_pretrained(model, torch_dtype=dtype)
                 generator = torch.Generator(device=device).manual_seed(
                     request.seed if request.seed >= 0 else torch.seed())
-                progress({"status": "running", "progress": 0.25, "message": "Denoising"})
+                emit(progress, status="running", progress=0.25, message="Denoising")
                 result = pipeline(prompt=request.prompt, negative_prompt=request.negative_prompt,
                                   width=request.width, height=request.height,
                                   num_inference_steps=request.steps, guidance_scale=request.cfg,
                                   num_images_per_prompt=max(1, request.batch), generator=generator)
         except CancelledError:
             raise
+        except BackendError:
+            raise
         except Exception as exc:
             raise BackendError(f"diffusers generation failed: {exc}") from exc
         finally:
             self.free_vram()
+        if not getattr(result, "images", None):
+            raise BackendError("diffusers returned no image.")
         self.output_dir.mkdir(parents=True, exist_ok=True)
         stamp = int(time.time())
         short = uuid.uuid4().hex[:6]

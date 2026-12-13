@@ -3,7 +3,7 @@ import sys, tempfile, time
 from pathlib import Path
 from unittest.mock import patch
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QApplication, QFileDialog
+from PySide6.QtWidgets import QApplication, QFileDialog, QTabWidget
 from PIL import Image
 from fa.app import Studio, STYLE
 from fa.model import load_project
@@ -66,11 +66,57 @@ with tempfile.TemporaryDirectory() as d:
     assert ui.llm_panel and ui.llm_panel.workflow.count()==5
     assert ui.llm_panel.unload_before.isChecked()
     assert hasattr(ui.gen_panel,"image_enhance") and hasattr(ui.gen_panel,"video_enhance")
-    assert ui.toolbar.assets and ui.toolbar.llm
-    ui._show_assets(); ui._show_llm(); app.processEvents()
-    assert not ui.repo_dock.isHidden() and not ui.llm_dock.isHidden()
+    # Canvas-first 3-zone shell: drawer starts closed and leaves >=65% width.
+    assert not ui.drawer.isVisible() and not ui._drawer_open
+    ui.resize(1380,900); app.processEvents()
+    assert ui.viewport.width() >= ui.width()*0.65
+    ui.resize(1280,720); app.processEvents()
+    assert ui.viewport.width() >= ui.width()*0.65
+    ui.resize(1380,900); app.processEvents()
+    for name, index in (("layers",0),("assets",1),("generate",2),("llm",3)):
+        ui._show_drawer(name); app.processEvents()
+        assert ui.drawer.isVisible() and ui.drawer.currentIndex()==index
+        assert sum(1 for widget in ui.rail_buttons.values() if widget.isChecked())==1
+        assert ui.rail_buttons[name].isChecked()
+    ui._show_assets(); assert ui.drawer.currentIndex()==1
+    ui._show_generate(); assert ui.drawer.currentIndex()==2
+    ui._show_llm(); assert ui.drawer.currentIndex()==3
+    ui._hide_drawer(); app.processEvents()
+    assert not ui.drawer.isVisible() and not any(
+        widget.isChecked() for widget in ui.rail_buttons.values())
+    # The inspector is contextual, not a wall of disabled controls.
+    choose("title"); app.processEvents()
+    assert ui.inspector.content_section.isVisible()
+    assert ui.inspector.transform_section.isVisible()
+    assert ui.inspector.look_section.isVisible()
+    assert not ui.inspector.clip_section.isVisible()
+    choose("city"); app.processEvents()
+    assert not ui.inspector.content_section.isVisible()
+    assert ui.inspector.transform_section.isVisible()
+    assert ui.inspector.look_section.isVisible()
+    assert not ui.inspector.clip_section.isVisible()
+    ui.inspector.set_layer({"name":"Clip","kind":"video","fps":24,
+                            "loop_mode":"loop","trim_in":0,"trim_out":None,
+                            "effects":{},"generation_metadata":None})
+    assert ui.inspector.clip_section.isVisible()
+    assert not ui.inspector.content_section.isVisible()
+    choose("title")
+    from fa.ui import SettingsDialog
+    dialog=SettingsDialog(ui.config,ui.repo_manager,ui.repo_panel,ui.llm_panel,ui)
+    assert dialog.findChild(QTabWidget).count()==2
+    dialog.close()
+    assert ui._is_text_input(ui.repo_panel.search_edit)
+    assert not ui._is_text_input(ui.viewport)
+    # Scene direction receives the current stage aspect.
+    ui.aspect.setCurrentIndex(1); app.processEvents()
+    ui.llm_panel.set_project(ui.project, ui._preset())
+    assert ui.llm_panel._scene_project()["aspect"]=="9:16"
     calls=[]
     ui.llm_panel._start=lambda workflow,payload: (calls.append((workflow,payload)), None)[1]
+    ui.llm_panel.scene_director()
+    assert calls[-1][0]=="scene_director"
+    assert calls[-1][1]["project"]["aspect"]=="9:16"
+    ui.aspect.setCurrentIndex(0); app.processEvents()
     ui.gen_panel.image_prompt.setPlainText("storm city")
     ui.gen_panel.enhanceRequested.emit("t2i")
     assert calls[-1][0]=="prompt_enhancer" and calls[-1][1]["mode"]=="image"

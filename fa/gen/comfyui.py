@@ -280,6 +280,8 @@ class ComfyUIBackend(GenerationBackend):
     def _start_websocket(self, settings: GenSettings, client_id: str,
                          state: dict[str, Any], stop: threading.Event,
                          outdir: Path, job_id: str) -> threading.Thread | None:
+        if (settings.extra or {}).get("disable_websocket"):
+            return None
         try:
             import websocket  # type: ignore
         except Exception:

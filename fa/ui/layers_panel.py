@@ -56,7 +56,11 @@ class LayersPanel(QFrame):
         super().__init__()
         self.setObjectName("panel")
         layout = QVBoxLayout(self)
-        layout.addWidget(QLabel("SHOT LAYERS · FRONT TO BACK"))
+        layout.setContentsMargins(10, 10, 10, 10)
+        layout.setSpacing(8)
+        title = QLabel("SHOT LAYERS · FRONT TO BACK")
+        title.setObjectName("sectiontitle")
+        layout.addWidget(title)
         self.list = LayerList()
         layout.addWidget(self.list, 1)
         moves = QHBoxLayout()
@@ -84,14 +88,26 @@ class LayersPanel(QFrame):
         flags.addWidget(self.solo_button)
         flags.addWidget(self.relink_button)
         layout.addLayout(flags)
-        self.queue_label = QLabel("")
-        self.queue_label.setObjectName("scene")
-        layout.addWidget(self.queue_label)
         self._updating = False
         self._project = None
-        self.list.currentItemChanged.connect(lambda *_: self.selectionChanged.emit())
+        self.list.currentItemChanged.connect(self._current_changed)
         self.list.itemChanged.connect(self._visibility)
         self.list.reordered.connect(self.reordered.emit)
+
+    def _current_changed(self, *_):
+        if self._updating:
+            return
+        item = self.list.currentItem()
+        layer = None
+        if item is not None and self._project is not None:
+            layer_id = item.data(Qt.ItemDataRole.UserRole)
+            layer = next((entry for entry in self._project.get("layers", ())
+                          if entry.get("id") == layer_id), None)
+        self._updating = True
+        self.lock_button.setChecked(bool(layer and layer.get("locked")))
+        self.solo_button.setChecked(bool(layer and layer.get("solo")))
+        self._updating = False
+        self.selectionChanged.emit()
 
     def _selection_ids(self):
         return [item.data(Qt.ItemDataRole.UserRole) for item in self.list.selectedItems()]
@@ -152,6 +168,7 @@ class LayersPanel(QFrame):
 
     def set_active(self, layer_id):
         self._updating = True
+        found = False
         for index in range(self.list.count()):
             item = self.list.item(index)
             if item.data(Qt.ItemDataRole.UserRole) == layer_id:
@@ -160,7 +177,11 @@ class LayersPanel(QFrame):
                               if l.get("id") == layer_id), None)
                 self.lock_button.setChecked(bool(layer and layer.get("locked")))
                 self.solo_button.setChecked(bool(layer and layer.get("solo")))
+                found = True
                 break
+        if not found:
+            self.lock_button.setChecked(False)
+            self.solo_button.setChecked(False)
         self._updating = False
 
     def current_id(self):
@@ -169,6 +190,3 @@ class LayersPanel(QFrame):
 
     def selected_ids(self):
         return self._selection_ids()
-
-    def set_queue_summary(self, text):
-        self.queue_label.setText(text)

@@ -1,18 +1,19 @@
-"""Generate / AI Studio dock: image, video, queue and backend settings."""
+"""Generate drawer: image, video, queue and backend settings."""
 
 from __future__ import annotations
 
+import concurrent.futures
 import shutil
 import subprocess
 import tempfile
 from pathlib import Path
 
-from PySide6.QtCore import QTimer, Qt, Signal
+from PySide6.QtCore import QObject, QTimer, Qt, Signal
 from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDoubleSpinBox, QFormLayout, QFrame,
-                               QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem,
-                               QPlainTextEdit, QPushButton, QSpinBox, QTabWidget, QVBoxLayout,
-                               QWidget)
+                               QGridLayout, QHBoxLayout, QLabel, QLineEdit, QListWidget,
+                               QListWidgetItem, QPlainTextEdit, QPushButton, QScrollArea,
+                               QSpinBox, QTabWidget, QToolButton, QVBoxLayout, QWidget)
 
 from fa.contracts import GenRequest, GenSettings
 from fa.gen import make_backend
@@ -145,6 +146,10 @@ class QSliderCompat(QWidget):
         return super().blockSignals(value)
 
 
+class _TestBridge(QObject):
+    done = Signal(bool, str)
+
+
 def _prompt_edit():
     edit = QPlainTextEdit()
     edit.setPlaceholderText("Describe the shot…")
@@ -168,15 +173,22 @@ class GenPanel(QFrame):
         self._project = None
         self._selected_job = None
         self._loaded_video = None
+        self._closed = False
+        self._executor = concurrent.futures.ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="fa-gen-test")
+        self._test_bridge = _TestBridge(self)
+        self._test_bridge.done.connect(self._test_done)
         self.setObjectName("panel")
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(10, 10, 10, 10)
+        layout.setSpacing(8)
         self.tabs = QTabWidget()
+        self.tabs.setDocumentMode(True)
         layout.addWidget(self.tabs, 1)
-        self.tabs.addTab(self._image_tab(), "Image")
-        self.tabs.addTab(self._video_tab(), "Video")
-        self.tabs.addTab(self._queue_tab(), "Queue/History")
-        self.tabs.addTab(self._settings_tab(), "Backend Settings")
-        actions = QHBoxLayout()
+        self.tabs.addTab(self._scroll_page(self._image_tab()), "Image")
+        self.tabs.addTab(self._scroll_page(self._video_tab()), "Video")
+        self.tabs.addTab(self._scroll_page(self._queue_tab()), "Queue")
+        self.tabs.addTab(self._scroll_page(self._settings_tab()), "Backend")
         self.generate_button = QPushButton("Generate")
         self.generate_button.setObjectName("primary")
         self.generate_button.clicked.connect(self.generate)
@@ -186,10 +198,14 @@ class GenPanel(QFrame):
         self.replace_button.clicked.connect(lambda: self._emit_result(self.replaceRequested))
         self.free_button = QPushButton("Free VRAM")
         self.free_button.clicked.connect(self.free_vram)
-        actions.addWidget(self.generate_button)
-        actions.addWidget(self.insert_button)
-        actions.addWidget(self.replace_button)
-        actions.addWidget(self.free_button)
+        actions = QGridLayout()
+        actions.setContentsMargins(0, 0, 0, 0)
+        actions.setHorizontalSpacing(6)
+        actions.setVerticalSpacing(6)
+        actions.addWidget(self.generate_button, 0, 0, 1, 2)
+        actions.addWidget(self.insert_button, 1, 0)
+        actions.addWidget(self.replace_button, 1, 1)
+        actions.addWidget(self.free_button, 2, 0, 1, 2)
         layout.addLayout(actions)
         self.status = QLabel("ComfyUI is optional; generation is local-first.")
         self.status.setWordWrap(True)
@@ -204,20 +220,44 @@ class GenPanel(QFrame):
 
     def _image_tab(self):
         page = QWidget()
-        form = QFormLayout(page)
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(8, 8, 8, 8)
+        layout.setSpacing(8)
+        primary = QFormLayout()
+        primary.setContentsMargins(0, 0, 0, 0)
+        primary.setVerticalSpacing(6)
+        primary.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
         self.image_mode = QComboBox()
         self.image_mode.addItems(["Text to Image (T2I)", "Image to Image (I2I)"])
-        form.addRow("Mode", self.image_mode)
+        primary.addRow("Mode", self.image_mode)
         self.image_prompt = _prompt_edit()
-        form.addRow("Prompt", self.image_prompt)
+        primary.addRow("Prompt", self.image_prompt)
         self.image_enhance = QPushButton("Enhance with LM Studio")
         self.image_enhance.clicked.connect(lambda: self.enhanceRequested.emit("t2i"))
-        form.addRow("", self.image_enhance)
+        primary.addRow(self.image_enhance)
+        layout.addLayout(primary)
+
+        self.image_advanced_toggle = self._advanced_toggle("Advanced · negative, model, sampling, canvas")
+        layout.addWidget(self.image_advanced_toggle)
+        self.image_advanced = QWidget()
+        advanced = QVBoxLayout(self.image_advanced)
+        advanced.setContentsMargins(0, 0, 0, 0)
+        advanced.setSpacing(7)
+        form = QFormLayout()
+        form.setContentsMargins(0, 0, 0, 0)
+        form.setVerticalSpacing(6)
+        form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
         self.image_negative = _prompt_edit()
         form.addRow("Negative", self.image_negative)
         self.image_model = QLineEdit()
+        self.image_model.setPlaceholderText("Optional model override")
         form.addRow("Model", self.image_model)
-        row = QHBoxLayout()
+        advanced.addLayout(form)
+
+        grid = QGridLayout()
+        grid.setContentsMargins(0, 0, 0, 0)
+        grid.setHorizontalSpacing(8)
+        grid.setVerticalSpacing(6)
         self.image_seed = QSpinBox()
         self.image_seed.setRange(-1, 2 ** 31 - 1)
         self.image_seed.setSpecialValueText("Random")
@@ -225,12 +265,6 @@ class GenPanel(QFrame):
         self.image_steps = QSpinBox()
         self.image_steps.setRange(1, 150)
         self.image_steps.setValue(20)
-        row.addWidget(QLabel("Seed"))
-        row.addWidget(self.image_seed)
-        row.addWidget(QLabel("Steps"))
-        row.addWidget(self.image_steps)
-        form.addRow("Sampling", row)
-        row2 = QHBoxLayout()
         self.image_cfg = QDoubleSpinBox()
         self.image_cfg.setRange(0, 30)
         self.image_cfg.setValue(7)
@@ -242,37 +276,68 @@ class GenPanel(QFrame):
         self.image_height.setValue(1024)
         self.image_batch = QSpinBox()
         self.image_batch.setRange(1, 8)
-        row2.addWidget(QLabel("CFG"))
-        row2.addWidget(self.image_cfg)
-        row2.addWidget(QLabel("W"))
-        row2.addWidget(self.image_width)
-        row2.addWidget(QLabel("H"))
-        row2.addWidget(self.image_height)
-        row2.addWidget(QLabel("Batch"))
-        row2.addWidget(self.image_batch)
-        form.addRow("Canvas", row2)
+        for row, (left, right) in enumerate((
+                (("Seed", self.image_seed), ("Steps", self.image_steps)),
+                (("CFG", self.image_cfg), ("Batch", self.image_batch)),
+                (("Width", self.image_width), ("Height", self.image_height)))):
+            for column, (text, field) in enumerate((left, right)):
+                grid.addWidget(QLabel(text), row, column * 2)
+                grid.addWidget(field, row, column * 2 + 1)
+        advanced.addLayout(grid)
+
         self.image_match = QCheckBox("Match Canvas")
         self.image_init = QComboBox()
         self.image_init.addItems(["Rendered canvas", "Selected layer"])
-        form.addRow(self.image_match, self.image_init)
+        match_row = QHBoxLayout()
+        match_row.addWidget(self.image_match)
+        match_row.addWidget(self.image_init, 1)
+        advanced.addLayout(match_row)
+        self.image_advanced.hide()
+        self.image_advanced_toggle.toggled.connect(self.image_advanced.setVisible)
+        layout.addWidget(self.image_advanced)
+        layout.addStretch(1)
         return page
 
     def _video_tab(self):
         page = QWidget()
-        form = QFormLayout(page)
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(8, 8, 8, 8)
+        layout.setSpacing(8)
+        primary = QFormLayout()
+        primary.setContentsMargins(0, 0, 0, 0)
+        primary.setVerticalSpacing(6)
+        primary.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
         self.video_mode = QComboBox()
         self.video_mode.addItems(["Text to Video (T2V)", "Canvas to Video (I2V)"])
-        form.addRow("Mode", self.video_mode)
+        primary.addRow("Mode", self.video_mode)
         self.video_prompt = _prompt_edit()
-        form.addRow("Prompt", self.video_prompt)
+        primary.addRow("Prompt", self.video_prompt)
         self.video_enhance = QPushButton("Enhance with LM Studio")
         self.video_enhance.clicked.connect(lambda: self.enhanceRequested.emit("t2v"))
-        form.addRow("", self.video_enhance)
+        primary.addRow(self.video_enhance)
+        layout.addLayout(primary)
+
+        self.video_advanced_toggle = self._advanced_toggle("Advanced · negative, model, clip, canvas")
+        layout.addWidget(self.video_advanced_toggle)
+        self.video_advanced = QWidget()
+        advanced = QVBoxLayout(self.video_advanced)
+        advanced.setContentsMargins(0, 0, 0, 0)
+        advanced.setSpacing(7)
+        form = QFormLayout()
+        form.setContentsMargins(0, 0, 0, 0)
+        form.setVerticalSpacing(6)
+        form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
         self.video_negative = _prompt_edit()
         form.addRow("Negative", self.video_negative)
         self.video_model = QLineEdit()
+        self.video_model.setPlaceholderText("Optional model override")
         form.addRow("Model", self.video_model)
-        row = QHBoxLayout()
+        advanced.addLayout(form)
+
+        grid = QGridLayout()
+        grid.setContentsMargins(0, 0, 0, 0)
+        grid.setHorizontalSpacing(8)
+        grid.setVerticalSpacing(6)
         self.video_frames = QSpinBox()
         self.video_frames.setRange(1, 600)
         self.video_frames.setValue(24)
@@ -289,32 +354,54 @@ class GenPanel(QFrame):
         self.video_seed.setRange(-1, 2 ** 31 - 1)
         self.video_seed.setSpecialValueText("Random")
         self.video_seed.setValue(-1)
-        row.addWidget(QLabel("Frames"))
-        row.addWidget(self.video_frames)
-        row.addWidget(QLabel("FPS"))
-        row.addWidget(self.video_fps)
-        row.addWidget(QLabel("Motion"))
-        row.addWidget(self.video_motion)
-        row.addWidget(QLabel("Seed"))
-        row.addWidget(self.video_seed)
-        form.addRow("Clip", row)
-        row2 = QHBoxLayout()
         self.video_width = QSpinBox()
         self.video_width.setRange(64, 4096)
         self.video_width.setValue(768)
         self.video_height = QSpinBox()
         self.video_height.setRange(64, 4096)
         self.video_height.setValue(512)
-        row2.addWidget(QLabel("W"))
-        row2.addWidget(self.video_width)
-        row2.addWidget(QLabel("H"))
-        row2.addWidget(self.video_height)
-        row2.addWidget(QLabel("Duration"))
-        row2.addWidget(self.video_duration)
-        form.addRow("Canvas", row2)
+        grid_items = [
+            (("Frames", self.video_frames), ("FPS", self.video_fps)),
+            (("Motion", self.video_motion), ("Seed", self.video_seed)),
+            (("Width", self.video_width), ("Height", self.video_height)),
+            (("Duration", self.video_duration), None),
+        ]
+        for row, pair in enumerate(grid_items):
+            for column, item in enumerate(pair):
+                if item is None:
+                    continue
+                text, field = item
+                grid.addWidget(QLabel(text), row, column * 2)
+                grid.addWidget(field, row, column * 2 + 1)
+        advanced.addLayout(grid)
+
         self.video_match = QCheckBox("Match Canvas")
-        form.addRow(self.video_match)
+        advanced.addWidget(self.video_match)
+        self.video_advanced.hide()
+        self.video_advanced_toggle.toggled.connect(self.video_advanced.setVisible)
+        layout.addWidget(self.video_advanced)
+        layout.addStretch(1)
         return page
+
+    @staticmethod
+    def _scroll_page(page):
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setWidget(page)
+        return scroll
+
+    @staticmethod
+    def _advanced_toggle(text):
+        toggle = QToolButton()
+        toggle.setText(text)
+        toggle.setCheckable(True)
+        toggle.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
+        toggle.setArrowType(Qt.ArrowType.RightArrow)
+        toggle.toggled.connect(lambda checked: toggle.setArrowType(
+            Qt.ArrowType.DownArrow if checked else Qt.ArrowType.RightArrow))
+        return toggle
 
     def _queue_tab(self):
         page = QWidget()
@@ -509,14 +596,37 @@ class GenPanel(QFrame):
             self.status.setText(f"VRAM cleanup failed: {exc}")
 
     def test_connection(self):
+        """Probe the backend off the UI thread; ComfyUI may be offline."""
+        if self._closed or not self.test_button.isEnabled():
+            return
         settings = self.settings()
+        self.test_button.setEnabled(False)
         self.backend_status.setText("Testing…")
+
+        def probe():
+            try:
+                backend = make_backend(settings)
+                return backend.test_connection()
+            except Exception as exc:
+                return False, str(exc)
+
+        future = self._executor.submit(probe)
+        future.add_done_callback(self._test_ready)
+
+    def _test_ready(self, future):
+        if self._closed:
+            return
         try:
-            backend = make_backend(settings)
-            ok, message = backend.test_connection()
-            self.backend_status.setText(("Connected: " if ok else "Not connected: ") + message)
+            ok, message = future.result()
         except Exception as exc:
-            self.backend_status.setText(f"Not connected: {exc}")
+            ok, message = False, str(exc)
+        self._test_bridge.done.emit(bool(ok), str(message))
+
+    def _test_done(self, ok, message):
+        if self._closed:
+            return
+        self.test_button.setEnabled(True)
+        self.backend_status.setText(("Connected: " if ok else "Not connected: ") + message)
 
     # -- queue polling --------------------------------------------------
 
@@ -549,6 +659,19 @@ class GenPanel(QFrame):
             job = self.queue.get(self._selected_job)
             if job is not None:
                 self._show_job(job)
+
+    def shutdown(self):
+        self._closed = True
+        self.timer.stop()
+        try:
+            self.video_preview.cleanup()
+        except Exception:
+            pass
+        self._executor.shutdown(wait=False, cancel_futures=True)
+
+    def closeEvent(self, event):
+        self.shutdown()
+        super().closeEvent(event)
 
     def _show_job(self, job):
         self.job_status.setText(

@@ -1,18 +1,20 @@
-# Frame Atelier (v0.2.0)
+# Frame Atelier (v0.3.0)
 
-A native Linux offline 2.5D shot editor, still compositor and video exporter built with PySide6, OpenGL 3.3 EGL (`moderngl`), Pillow, and FFmpeg. An optional local AI Studio adds text-to-image, image-to-image, text-to-video and image-to-video generation through ComfyUI, a local `diffusers` pipeline or a custom HTTP endpoint.
+A native Linux offline 2.5D shot editor, still compositor and video exporter built with PySide6, OpenGL 3.3 EGL (`moderngl`), Pillow, and FFmpeg. An optional local AI Studio adds text-to-image, image-to-image, text-to-video and image-to-video generation through ComfyUI, a local `diffusers` pipeline or a custom HTTP endpoint. A federated Asset Hub searches Wikimedia, Openverse, NASA, third-party stock APIs and local folders, and an optional LM Studio drawer writes prompts, titles, scene direction and repo queries locally.
 
 Frame Atelier opens directly onto **Stormglass Station**—a 10-second, 30 fps looping multi-plane scene made of original procedural plates—with no cloud account, no external model download, and no background daemon required.
 
 ![Frame Atelier default workspace showing Stormglass Station](docs/images/workspace-default.png)
 
-*Default workspace on launch: **Stormglass Station** at `00.00 s` running on the OpenGL EGL compositor (`OpenGL · NVIDIA GeForce RTX 3050/PCIe/SSE2`), with the five scene layers, inspector, compositing order diagram, and frame timeline.*
+*Default workspace on launch: **Stormglass Station** at `00.00 s` running on the OpenGL EGL compositor (`OpenGL · NVIDIA GeForce RTX 3050/PCIe/SSE2`), with the canvas-first three-zone shell: a slim action bar, the collapsed Layers rail and contextual inspector, and the frame timeline.*
 
 ---
 
 ## Highlights
 
 - **100% Offline Native Desktop App**: Runs locally on Linux x86-64 with a dark, high-contrast PySide6 Fusion UI (`1380×900` default window, `960×640` minimum).
+- **Canvas First, One Drawer**: A slim action bar keeps Undo, Redo, Fit, 100%, Export and Settings at hand. The left rail switches between **Layers**, **Asset Hub**, **Generate** and **AI Text**, with exactly one drawer open; click the active icon or the collapse arrow to give the canvas the full width. The default viewport keeps at least 70% of the window width.
+- **Contextual Inspector**: The right side shows only controls that apply to the selected layer: text content, transform, blend/effects, clip timing or metadata. Advanced generation, Asset Hub and LM Studio parameters sit behind **Advanced** accordions and the Settings dialog (`Ctrl+,`).
 - **Hardware-Accelerated OpenGL 3.3 EGL + CPU Fallback**: Composites premultiplied RGBA layers in `moderngl` over EGL and transparently falls back to Pillow on the CPU (`--backend cpu` or when EGL is unavailable). The top-right status badge shows the live renderer.
 - **2.5D Depth Parallax Camera**: Each layer carries `depth`, `scale`, `rotation`, `x`/`y` offset and `opacity`. The global **Drift** camera animates a seamless closed-loop parallax orbit over the project duration.
 - **Layers, Groups & Media**: Reorder layers front-to-back by drag or with **Front** / **Back**; group layers into folders; lock and solo layers; import stills (`.png`, `.jpg`, `.jpeg`, `.webp`, `.bmp`) or animated clips (`.mp4`, `.webm`, `.gif`); and drag files straight onto the canvas.
@@ -21,7 +23,9 @@ Frame Atelier opens directly onto **Stormglass Station**—a 10-second, 30 fps l
 - **Aspect Presets**: Work and export in **16:9 landscape**, **9:16 portrait**, **1:1 square** or **4:5 portrait**. The preset drives the live viewport, stills and video.
 - **High-DPI Still Export**: Supersampled 2× renders saved as PNG, WebP or JPEG in a background worker with cancellation.
 - **Video Export**: FFmpeg-backed **H.264 MP4**, **VP9 WebM** and **GIF**, rendered on a worker thread with progress and safe cancellation.
-- **Local AI Studio**: A collapsible dock with **Image (T2I/I2I)**, **Video (T2V/I2V)**, **Queue/History** and **Backend Settings** tabs. Primary backend is a local ComfyUI server (HTTP + optional WebSocket progress/previews, editable workflow JSONs). Optional local `diffusers` and generic OpenAI-compatible/custom HTTP image endpoints are also supported. Generated media lands in the project-local `generated/` folder and can be inserted or used to replace a layer, with full generation metadata (engine, model, prompt, negative prompt, seed, steps, CFG).
+- **Local AI Studio**: The **Generate** drawer has **Image (T2I/I2I)**, **Video (T2V/I2V)**, **Queue/History** and **Backend Settings** tabs. Primary backend is a local ComfyUI server (HTTP + optional WebSocket progress/previews, editable workflow JSONs). Optional local `diffusers` and generic OpenAI-compatible/custom HTTP image endpoints are also supported. Generated media lands in the project-local `generated/` folder and can be inserted or used to replace a layer, with full generation metadata (engine, model, prompt, negative prompt, seed, steps, CFG). Seed, CFG, steps, negative prompt, workflow JSON and acceleration options are under **Advanced**.
+- **Federated Asset Hub**: Search Wikimedia Commons, Openverse, NASA, Unsplash, Pexels, Pixabay and local folders at the same time. Results show license, author and size with cached thumbnails; insert them as layers, replace a layer, send them to Img2Img/I2V, or copy attribution. Local folders are indexed in a background thread and the first search returns a partial page within a short budget instead of waiting on a huge folder.
+- **AI Text · LM Studio**: Optional local LM Studio workflows for prompt enhancement, title/copy, repo queries and **Scene Art Director**. Scene direction receives the current stage aspect, and the handoff can unload LM Studio before T2I/T2V to release VRAM.
 - **Portable Projects**: `schema_version` migration for legacy `.frame.json` files, atomic saves, crash-safe autosave and recovery, one-click asset relinking, and **Package Project** to bundle the document plus referenced assets as a portable folder or zip.
 - **Shared Undo/Redo**: Transforms, reordering, visibility, property edits, AI layer insertions and deletions all go through one command stack (`Ctrl+Z` / `Ctrl+Shift+Z`).
 - **Responsive Editing**: A latest-wins preview queue and background still/video encoders keep the window responsive while you drag, scrub or export.
@@ -32,11 +36,11 @@ Frame Atelier opens directly onto **Stormglass Station**—a 10-second, 30 fps l
 
 ### Reordering Depth & Scrubbing Parallax
 
-In the default **Stormglass Station** scene, **Stormglass Title** (`depth 0.45`) sits behind **Steel Truss** (`depth 0.75`), partially occluding the lettering. Selecting **Stormglass Title** and clicking **Front** moves it in front of the truss—updating both the viewport and the **COMPOSITING ORDER** diagram—while scrubbing the timeline demonstrates the parallax drift across depths.
+In the default **Stormglass Station** scene, **Stormglass Title** (`depth 0.45`) sits behind **Steel Truss** (`depth 0.75`), partially occluding the lettering. Open the **Layers** rail, select **Stormglass Title** and click **Front** to move it in front of the truss—the viewport and front-to-back layer stack update together—while scrubbing the timeline demonstrates the parallax drift across depths.
 
 ![Stormglass Title moved in front of Steel Truss at 01.93 s](docs/images/workspace-title-front.png)
 
-*After clicking **Front** on **Stormglass Title** and scrubbing to frame 58 (`01.93 s`): the title clears the steel truss, the **COMPOSITING ORDER** diagram reflects the updated stack, and `•` in the title bar tracks unsaved edits (`Ctrl+Z` / `Ctrl+Shift+Z` to undo/redo).*
+*After clicking **Front** on **Stormglass Title** and scrubbing to frame 58 (`01.93 s`): the title clears the steel truss, the **Layers** drawer reflects the updated front-to-back stack, and `•` in the title bar tracks unsaved edits (`Ctrl+Z` / `Ctrl+Shift+Z` to undo/redo).*
 
 ### Aspect Presets
 
@@ -132,13 +136,15 @@ rm -rf ~/.local/share/frame-atelier \
 
 1. **Launch Frame Atelier**: **Stormglass Station** opens automatically with 5 layers and a 10-second loop (`300` frames at `30 fps`).
 2. **Reorder a layer**: Select **Stormglass Title** in **SHOT LAYERS · FRONT TO BACK** and click **Front** once to place it ahead of **Steel Truss**. Press `Ctrl+Z` / `Ctrl+Shift+Z` to undo/redo; the shared stack covers reordering, transforms, visibility and property edits.
-3. **Navigate the viewport**: Scroll to zoom, hold `Space` and drag to pan, click **Fit** or **100%**, and enable **Thirds**, **Center** or **Safe** guides in the toolbar. Drag a layer to move it, use the corner handles to scale and the top handle to rotate; hold `Shift` to constrain.
+3. **Navigate the viewport**: Scroll to zoom, hold `Space` and drag to pan, click **Fit** or **100%**, and enable **Thirds**, **Center** or **Safe** guides from the **View** menu. Drag a layer to move it, use the corner handles to scale and the top handle to rotate; hold `Shift` to constrain.
 4. **Pick an aspect preset**: Switch between **Landscape 16:9**, **Portrait 9:16**, **Square 1:1** and **Portrait 4:5** in the stage bar. The viewport and exports follow the preset.
 5. **Import and mask**: Click **Import** to add a still or clip, or drop files onto the canvas. Select an image layer, click **Mask Polygon**, click at least 3 vertices around the region to keep, and confirm **OK**. A new `<name> cutout` layer is inserted above the original without changing the source file.
 6. **Composite**: In **LAYER INSPECTOR**, set **Blend**, **Opacity**, **Blur**, **Exposure**, **Drop shadow**, **Glow** and **Tint**. Use **Group**, **Lock** and **Solo** in the layer panel to organise and isolate work.
-7. **Generate locally (optional)**: Open **Generate** (`Ctrl+G`) and choose **Image** or **Video**. Set the prompt, negative prompt, model, seed, steps, CFG, resolution and **Match Canvas**, then **Generate**. Watch progress in **Queue/History**, cancel a job, or use **Free VRAM** after a batch. Insert the result as a layer or replace the selected layer.
-8. **Save, package and recover**: Save (`Ctrl+S`) to `.frame.json`. **Package** (`Ctrl+P`) bundles the document and every referenced asset as a zip. If an asset moves, select the layer and use **Relink** (`Ctrl+L`). Autosave keeps a crash-safe recovery document; **File → Recover autosave** restores it.
-9. **Export**:
+7. **Generate locally (optional)**: Open the **Gen** rail (`Ctrl+G`) and choose **Image** or **Video**. Set the prompt and **Match Canvas**, open **Advanced** for the negative prompt, model, seed, steps, CFG and resolution, then **Generate**. Watch progress in **Queue/History**, cancel a job, or use **Free VRAM** after a batch. Insert the result as a layer or replace the selected layer.
+8. **Search assets (optional)**: Open the **Assets** rail (`Ctrl+Shift+A`), type a query and press **Search**. Filter by repository or shape; Wikimedia, Openverse, NASA and local folders need no key. Sort results with **Load More**, double-click to insert, or send a result to Img2Img/I2V. Add local folders and optional stock API keys under **Advanced** or **Settings** (`Ctrl+,`).
+9. **Direct text locally (optional)**: Open **AI Text** (`Ctrl+Shift+T`) to run LM Studio workflows. **Scene Art Director** sends the current stage aspect with the scene; **AI Keywords** fills the Asset Hub search from a scene concept.
+10. **Save, package and recover**: Save (`Ctrl+S`) to `.frame.json`. **Package** (`Ctrl+P`) bundles the document and every referenced asset as a zip. If an asset moves, select the layer and use **Relink** (`Ctrl+L`). Autosave keeps a crash-safe recovery document; **File → Recover autosave** restores it.
+11. **Export**:
    - **Save still** (`Ctrl+Shift+S`): supersampled PNG, WebP or JPEG in the selected preset, rendered in a background worker.
    - **Export** (`Ctrl+E`): H.264 MP4, VP9 WebM or GIF in the selected preset, with progress and cancellation.
 
@@ -158,7 +164,7 @@ usage: frame-atelier [-h] [--backend {auto,gpu,cpu}] [--render-demo MP4]
 | `--backend {auto,gpu,cpu}` | `auto` (default) tries OpenGL 3.3 EGL and falls back to Pillow CPU; `gpu` requires EGL; `cpu` forces Pillow |
 | `--render-demo MP4` | Headlessly render the bundled **Stormglass Station** demo to an MP4 file and exit |
 | `--portrait` | With `--render-demo`, render at `1080×1920` instead of `1920×1080` |
-| `--version` | Print version (`0.2.0`) and exit |
+| `--version` | Print version (`0.3.0`) and exit |
 
 Examples:
 
@@ -191,7 +197,10 @@ frame-atelier --render-demo ./Stormglass-vertical.mp4 --portrait
 | `Ctrl+Space` | Play / pause timeline |
 | `Ctrl+0` | Fit to view |
 | `Ctrl+1` | Zoom 100% |
-| `Ctrl+G` | Show / hide the Generate studio |
+| `Ctrl+G` | Show the Generate drawer |
+| `Ctrl+Shift+A` | Show the Asset Hub drawer |
+| `Ctrl+Shift+T` | Show the AI Text drawer |
+| `Ctrl+,` | Open Settings (Asset Hub and AI Text) |
 | `F1` | Keyboard shortcut cheat sheet |
 
 Viewport: wheel zooms, `Space`+drag pans, drag the layer to move, corner handles scale, the top handle rotates, and `Shift` constrains movement or snaps rotation.
@@ -263,7 +272,7 @@ Key schema and persistence guarantees:
 - **Render paths**: The OpenGL path composites normal, unaffected layers. Blend modes, effects and rotation use the Pillow CPU path so the result stays deterministic and identical between backends.
 - **Per-layer cache**: Source images, video frames, text textures and transformed sprites are cached. Moving or editing one layer does not re-transform unchanged layers.
 - **Exports**: MP4 (`libx264`, `yuv420p`, `bt709`, `+faststart`), WebM (`libvpx-vp9`) and GIF, all silent video-only streams. Stills are rendered at 2× and downsampled with Lanczos.
-- **AI Studio scope**: Generation is local-first and optional. ComfyUI is the primary backend; `diffusers` and custom HTTP endpoints are optional. No cloud account is required, and no machine-learning package is imported at startup.
+- **AI Studio scope**: Generation, Asset Hub and AI Text are optional and local-first. ComfyUI is the primary generation backend; `diffusers`, custom HTTP endpoints and LM Studio are optional. No cloud account is required, no machine-learning package is imported at startup, and local library indexing runs off the UI thread.
 - **Not included**: multi-track audio editing, cloud generation, Deep OpenEXR, and collaboration features.
 
 ---
@@ -280,8 +289,9 @@ frame-atelier/
 │   └── rain.png               # Layer 5: Rain on Glass (1600x900 RGBA)
 ├── docs/images/               # README screenshots and plate breakdown
 ├── fa/
-│   ├── __init__.py            # Package version (0.2.0)
-│   ├── app.py                 # Studio window and application wiring
+│   ├── __init__.py            # Package version (0.3.0)
+│   ├── app.py                 # Studio window, three-zone shell and application wiring
+│   ├── config.py              # Per-user config for Asset Hub and LM Studio
 │   ├── contracts.py           # Shared schema, job and history contracts
 │   ├── demo.py                # Stormglass Station demo project builder
 │   ├── model.py               # Schema validation, migration, atomic save/package
@@ -293,13 +303,17 @@ frame-atelier/
 │   │   ├── http_api.py        # OpenAI-compatible / custom HTTP adapter
 │   │   ├── queue.py           # Background jobs, progress, cancellation, VRAM hook
 │   │   └── workflows/         # Editable ComfyUI API-format templates
+│   ├── llm/                   # LM Studio client, prompts and background worker
+│   ├── repos/                 # Federated Asset Hub providers and local index
 │   ├── state/                 # Shared history, session, dirty state and autosave
-│   └── ui/                    # Canvas, layers, inspector, generate panel, toolbar
+│   └── ui/                    # Canvas, rail/drawer shell, inspector, panels, settings
 ├── tests/
-│   ├── gui_smoke.py           # Offscreen UI, history, presets, still/video export
+│   ├── gui_smoke.py           # Offscreen shelf, drawer, inspector and export checks
 │   ├── test_gen_engine.py     # Mocked queue, ComfyUI payload, cancellation, VRAM
+│   ├── test_lmstudio.py       # LM Studio API parsing, streaming and unload
 │   ├── test_model.py          # Schema, migration, packaging, history, autosave
-│   └── test_render.py         # Cache, blend modes, effects, presets, FFmpeg
+│   ├── test_render.py         # Cache, blend modes, effects, presets, FFmpeg
+│   └── test_repos.py          # Asset Hub providers, timeouts, dedupe, local index
 ├── tools/
 │   └── make_demo_assets.py    # Deterministic generator for Stormglass Station plates
 ├── Stormglass.frame.json      # Reference v1 project file

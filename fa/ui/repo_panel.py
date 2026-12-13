@@ -8,9 +8,9 @@ from pathlib import Path
 from PySide6.QtCore import QObject, QSize, Qt, Signal
 from PySide6.QtGui import QIcon, QImage, QPixmap
 from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QFileDialog, QFormLayout,
-                               QFrame, QGroupBox, QHBoxLayout, QLabel, QLineEdit,
-                               QListWidget, QListWidgetItem, QPushButton, QVBoxLayout,
-                               QWidget)
+                               QFrame, QGridLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit,
+                               QListWidget, QListWidgetItem, QPushButton, QToolButton,
+                               QVBoxLayout)
 
 from fa.config import AppConfig
 from fa.contracts import REPO_LABELS, REPO_SOURCES, RemoteAsset
@@ -39,6 +39,7 @@ class RepoPanel(QFrame):
         self._executor = concurrent.futures.ThreadPoolExecutor(
             max_workers=4, thread_name_prefix="fa-repo-ui")
         self._closed = False
+        self._searching = False
         self._generation = 0
         self._page = 1
         self._query = ""
@@ -52,21 +53,40 @@ class RepoPanel(QFrame):
 
     def _build(self):
         layout = QVBoxLayout(self)
-        layout.addWidget(QLabel("ASSET HUB · MULTI-REPO SEARCH"))
-        search_row = QHBoxLayout()
+        layout.setContentsMargins(10, 10, 10, 10)
+        layout.setSpacing(8)
+        header = QHBoxLayout()
+        title = QLabel("ASSET HUB")
+        title.setObjectName("sectiontitle")
+        header.addWidget(title)
+        header.addStretch(1)
+        self.settings_button = QToolButton()
+        self.settings_button.setText("Settings")
+        self.settings_button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
+        self.settings_button.clicked.connect(
+            lambda: self._toggle_settings(not self.advanced_toggle.isChecked()))
+        header.addWidget(self.settings_button)
+        layout.addLayout(header)
+
         self.search_edit = QLineEdit()
         self.search_edit.setPlaceholderText("Search stock, public-domain and local assets…")
         self.search_edit.returnPressed.connect(self.search)
+        layout.addWidget(self.search_edit)
+        search_row = QHBoxLayout()
+        search_row.setSpacing(6)
         self.search_button = QPushButton("Search")
         self.search_button.clicked.connect(self.search)
         self.keyword_button = QPushButton("AI Keywords")
         self.keyword_button.clicked.connect(self._request_keywords)
-        search_row.addWidget(self.search_edit, 1)
-        search_row.addWidget(self.search_button)
-        search_row.addWidget(self.keyword_button)
+        search_row.addWidget(self.search_button, 1)
+        search_row.addWidget(self.keyword_button, 1)
         layout.addLayout(search_row)
 
-        filters = QHBoxLayout()
+        filters = QFormLayout()
+        filters.setContentsMargins(0, 0, 0, 0)
+        filters.setHorizontalSpacing(8)
+        filters.setVerticalSpacing(5)
+        filters.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
         self.repo_filter = QComboBox()
         self.repo_filter.addItem("All repositories", None)
         for source in REPO_SOURCES:
@@ -75,19 +95,17 @@ class RepoPanel(QFrame):
         for label, value in (("Any orientation", "all"), ("Landscape", "landscape"),
                              ("Portrait", "portrait"), ("Square", "square")):
             self.orientation.addItem(label, value)
-        filters.addWidget(QLabel("Repo"))
-        filters.addWidget(self.repo_filter, 1)
-        filters.addWidget(QLabel("Shape"))
-        filters.addWidget(self.orientation)
+        filters.addRow("Repository", self.repo_filter)
+        filters.addRow("Shape", self.orientation)
         layout.addLayout(filters)
 
         self.results = QListWidget()
         self.results.setViewMode(QListWidget.ViewMode.IconMode)
         self.results.setResizeMode(QListWidget.ResizeMode.Adjust)
         self.results.setMovement(QListWidget.Movement.Static)
-        self.results.setIconSize(QSize(132, 92))
-        self.results.setGridSize(QSize(150, 128))
-        self.results.setSpacing(6)
+        self.results.setIconSize(QSize(120, 84))
+        self.results.setGridSize(QSize(136, 116))
+        self.results.setSpacing(5)
         self.results.setWordWrap(True)
         self.results.setUniformItemSizes(True)
         self.results.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
@@ -95,7 +113,6 @@ class RepoPanel(QFrame):
         self.results.itemDoubleClicked.connect(lambda _: self._insert())
         layout.addWidget(self.results, 1)
 
-        actions = QHBoxLayout()
         self.insert_button = QPushButton("Insert as Layer")
         self.insert_button.clicked.connect(self._insert)
         self.replace_button = QPushButton("Replace Selected")
@@ -106,10 +123,18 @@ class RepoPanel(QFrame):
         self.i2v_button.clicked.connect(self._send_i2v)
         self.copy_button = QPushButton("Copy Attribution")
         self.copy_button.clicked.connect(self._copy_attribution)
+        actions = QGridLayout()
+        actions.setContentsMargins(0, 0, 0, 0)
+        actions.setHorizontalSpacing(6)
+        actions.setVerticalSpacing(6)
+        actions.addWidget(self.insert_button, 0, 0)
+        actions.addWidget(self.replace_button, 0, 1)
+        actions.addWidget(self.img2img_button, 1, 0)
+        actions.addWidget(self.i2v_button, 1, 1)
+        actions.addWidget(self.copy_button, 2, 0, 1, 2)
         for widget in (self.insert_button, self.replace_button, self.img2img_button,
                        self.i2v_button, self.copy_button):
             widget.setEnabled(False)
-            actions.addWidget(widget)
         layout.addLayout(actions)
 
         bottom = QHBoxLayout()
@@ -123,8 +148,18 @@ class RepoPanel(QFrame):
         bottom.addWidget(self.load_more)
         layout.addLayout(bottom)
 
-        settings = QGroupBox("Local folders & optional API keys")
-        form = QFormLayout(settings)
+        self.advanced_toggle = QToolButton()
+        self.advanced_toggle.setText("Advanced · folders & API keys")
+        self.advanced_toggle.setCheckable(True)
+        self.advanced_toggle.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
+        self.advanced_toggle.setArrowType(Qt.ArrowType.RightArrow)
+        self.advanced_toggle.toggled.connect(self._toggle_settings)
+        layout.addWidget(self.advanced_toggle)
+
+        self.settings_box = QGroupBox("Local folders & optional API keys")
+        form = QFormLayout(self.settings_box)
+        form.setContentsMargins(8, 8, 8, 8)
+        form.setVerticalSpacing(6)
         self.local_folders = QListWidget()
         self.local_folders.setMaximumHeight(82)
         folder_row = QHBoxLayout()
@@ -150,9 +185,17 @@ class RepoPanel(QFrame):
         self.save_settings_button = QPushButton("Save Asset Hub Settings")
         self.save_settings_button.clicked.connect(self.save_settings)
         form.addRow(self.save_settings_button)
-        layout.addWidget(settings)
+        self.settings_box.hide()
+        layout.addWidget(self.settings_box)
 
     # -- settings -------------------------------------------------------
+    def _toggle_settings(self, checked=None):
+        visible = self.advanced_toggle.isChecked() if checked is None else bool(checked)
+        self.advanced_toggle.setChecked(visible)
+        self.advanced_toggle.setArrowType(
+            Qt.ArrowType.DownArrow if visible else Qt.ArrowType.RightArrow)
+        self.settings_box.setVisible(visible)
+
     def _load_settings(self):
         settings = self.config.repo_settings()
         self.local_folders.clear()
@@ -195,6 +238,8 @@ class RepoPanel(QFrame):
 
     # -- search ---------------------------------------------------------
     def search(self):
+        if self._closed or self._searching:
+            return
         query = self.search_edit.text().strip()
         if not query:
             self.status.setText("Type a search query first.")
@@ -215,30 +260,42 @@ class RepoPanel(QFrame):
         self._start_page(1)
 
     def _load_more(self):
-        if self._result is None or not self._query:
+        if self._closed or self._searching or self._result is None or not self._query:
             return
         self._page += 1
         self._start_page(self._page)
 
     def _start_page(self, page: int):
+        if self._closed:
+            return
         source = self.repo_filter.currentData()
         sources = [source] if source else None
         orientation = self.orientation.currentData() or "all"
         generation = self._generation
+        self._searching = True
         self.status.setText(f"Searching {self._query!r}…")
         self.search_button.setEnabled(False)
-        future = self._executor.submit(
-            self.manager.search, self._query, page, 24, orientation, "all", sources)
+        self.load_more.setEnabled(False)
+        try:
+            future = self._executor.submit(
+                self.manager.search, self._query, page, 24, orientation, "all", sources)
+        except RuntimeError as exc:
+            self._searching = False
+            self.search_button.setEnabled(True)
+            self.status.setText(f"Search unavailable: {exc}")
+            return
         future.add_done_callback(
             lambda done: self.bridge.searchDone.emit(done, generation))
 
     def _search_done(self, future, generation: int):
         if self._closed or generation != self._generation:
             return
+        self._searching = False
         self.search_button.setEnabled(True)
         try:
             result = future.result()
         except Exception as exc:
+            self.load_more.setEnabled(False)
             self.status.setText(f"Search failed: {exc}")
             return
         self._result = result
@@ -268,13 +325,16 @@ class RepoPanel(QFrame):
             f"{asset.title}\n{asset.dimensions}\n{asset.license or 'Unknown license'}\n"
             f"{attribution}")
         item.setIcon(QIcon(self._placeholder()))
-        item.setSizeHint(QSize(146, 124))
+        item.setSizeHint(QSize(130, 112))
         self.results.addItem(item)
-        self._executor.submit(self._read_thumb, asset)
+        try:
+            self._executor.submit(self._read_thumb, asset)
+        except RuntimeError:
+            pass
 
     @staticmethod
     def _placeholder() -> QPixmap:
-        pixmap = QPixmap(132, 92)
+        pixmap = QPixmap(120, 84)
         pixmap.fill(Qt.GlobalColor.darkGray)
         return pixmap
 
@@ -295,7 +355,7 @@ class RepoPanel(QFrame):
         if image.isNull():
             return
         pixmap = QPixmap.fromImage(image).scaled(
-            132, 92, Qt.AspectRatioMode.KeepAspectRatio,
+            120, 84, Qt.AspectRatioMode.KeepAspectRatio,
             Qt.TransformationMode.SmoothTransformation)
         for index in range(self.results.count()):
             item = self.results.item(index)
@@ -366,11 +426,9 @@ class RepoPanel(QFrame):
         self.status.setText("AI keywords: " + " · ".join(queries))
         self.search()
 
-    def set_project(self, project):
-        return None
-
     def shutdown(self):
         self._closed = True
+        self._searching = False
         self._executor.shutdown(wait=False, cancel_futures=True)
 
     def closeEvent(self, event):

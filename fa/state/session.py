@@ -18,6 +18,7 @@ class StudioSession:
         self.project = copy.deepcopy(project)
         self.path = Path(path) if path is not None else None
         self.history = History(copy.deepcopy(self.project))
+        self._saved_state = copy.deepcopy(self.project)
         self.dirty = False
         self.autosave = autosave if autosave is not None else Autosave()
         self.autosave.discard(self.path)
@@ -28,14 +29,21 @@ class StudioSession:
             self.path = Path(path) if path is not None else None
         if reset_history:
             self.history.reset(copy.deepcopy(self.project))
+        self._saved_state = copy.deepcopy(self.project)
         self.dirty = False
         self.autosave.discard(self.path)
+
+    def sync(self, project: dict[str, Any]) -> bool:
+        """Adopt a live project and recompute dirty against the saved state."""
+        self.project = copy.deepcopy(project)
+        self.dirty = self.project != self._saved_state
+        return self.dirty
 
     def edit(self, new_state: dict[str, Any], label: str = "edit") -> dict[str, Any]:
         snapshot = copy.deepcopy(new_state)
         self.history.commit(snapshot, label)
         self.project = snapshot
-        self.dirty = True
+        self.dirty = snapshot != self._saved_state
         return self.project
 
     def commit(self, mutator: Callable[[dict[str, Any]], None], label: str = "edit") -> dict[str, Any]:
@@ -48,7 +56,7 @@ class StudioSession:
         if state is None:
             return False
         self.project = copy.deepcopy(state)
-        self.dirty = True
+        self.dirty = self.project != self._saved_state
         return True
 
     def redo(self) -> bool:
@@ -56,12 +64,13 @@ class StudioSession:
         if state is None:
             return False
         self.project = copy.deepcopy(state)
-        self.dirty = True
+        self.dirty = self.project != self._saved_state
         return True
 
     def mark_saved(self, path=None) -> None:
         if path is not None:
             self.path = Path(path)
+        self._saved_state = copy.deepcopy(self.project)
         self.dirty = False
         self.autosave.discard(self.path)
 

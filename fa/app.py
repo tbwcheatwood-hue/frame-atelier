@@ -12,18 +12,19 @@ import uuid
 from pathlib import Path
 
 from PIL import Image, ImageChops, ImageDraw, ImageOps
-from PySide6.QtCore import (QBuffer, QByteArray, QEvent, QIODevice, QObject, QPoint, QRect,
-                            QSize, QStandardPaths, Qt, QThread, QTimer, Signal)
-from PySide6.QtGui import QAction, QColor, QFont, QIcon, QImage, QPainter, QPen, QPixmap, QPolygon
-from PySide6.QtWidgets import (QApplication, QComboBox, QDialog, QDialogButtonBox, QDockWidget,
-                               QDoubleSpinBox, QFileDialog, QFrame, QHBoxLayout, QInputDialog,
-                               QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow,
-                               QMessageBox, QProgressDialog, QPushButton, QSizePolicy, QSlider,
-                               QSplitter, QToolButton, QVBoxLayout, QWidget)
+from PySide6.QtCore import (QBuffer, QByteArray, QEvent, QIODevice, QObject, QStandardPaths,
+                            Qt, QThread, QTimer, Signal)
+from PySide6.QtGui import QAction, QFont, QIcon, QImage, QPixmap
+from PySide6.QtWidgets import (QAbstractSpinBox, QApplication, QComboBox, QDialog,
+                               QDialogButtonBox, QDoubleSpinBox, QFileDialog, QFrame,
+                               QHBoxLayout, QInputDialog, QLabel, QLineEdit, QMainWindow,
+                               QMessageBox, QPlainTextEdit, QProgressDialog, QPushButton,
+                               QScrollArea, QSizePolicy, QSlider, QSplitter, QStackedWidget,
+                               QStyle, QTextEdit, QToolButton, QVBoxLayout, QWidget)
 
 from fa import __version__
 from fa.config import AppConfig
-from fa.contracts import aspect_size, default_effects, normalize_layer, SCHEMA_VERSION
+from fa.contracts import aspect_size, normalize_layer, SCHEMA_VERSION
 from fa.demo import ASSETS, make_demo
 from fa.gen import GenerationQueue
 from fa.model import (ProjectError, effective_locked, load_project, migrate_project,
@@ -31,37 +32,56 @@ from fa.model import (ProjectError, effective_locked, load_project, migrate_proj
 from fa.render import ExportCancelled, RenderQueue, Renderer, export_still, export_video, export_mp4
 from fa.repos import RepoManager
 from fa.state.session import StudioSession
-from fa.ui import (CanvasView, GenPanel, Graph, Inspector, LayersPanel, LLMPanel,
-                   MaskPad, RepoPanel, Timeline, Toolbar)
+from fa.ui import (CanvasView, GenPanel, Inspector, LayersPanel, LLMPanel, MaskPad,
+                   RepoPanel, SettingsDialog, Timeline, Toolbar)
 
 STYLE = """
-QWidget {background:#10191e; color:#e8e5d9; font-family:'DejaVu Sans'; font-size:12px}
-QMenuBar, QMenu, QStatusBar, QToolBar {background:#142128; color:#e8e5d9}
-QMenu::item:selected, QMenuBar::item:selected {background:#36505b}
-QFrame#panel {background:#142128; border:1px solid #2e4149; border-radius:5px}
-QLabel#brand {font-family:'DejaVu Serif';font-size:23px;letter-spacing:3px;color:#ffe5af}
-QLabel#scene {color:#abbcc0;font-size:12px}
-QLabel#section {color:#c0d5db;font-weight:bold;font-size:12px}
-QLabel#viewport {background:#080e13;border:1px solid #314550}
-QPushButton, QToolButton {background:#1d3039; border:1px solid #3d5661; border-radius:4px; padding:6px 9px}
-QPushButton:hover, QToolButton:hover {border-color:#e4ac54}
-QPushButton:disabled, QToolButton:disabled {color:#829198; border-color:#303d42}
-QPushButton:checked {background:#31444b;color:#ffe0a1;border-color:#e4ac54}
-QPushButton#primary {background:#edbf72;color:#17252a;font-weight:bold;border:none;padding:9px 16px}
-QListWidget {background:#111c22;border:1px solid #2a414c;border-radius:4px}
-QListWidget::item {padding:8px;border-bottom:1px solid #20343e}
-QListWidget::item:selected {background:#31444b;color:#ffe0a1;border-left:3px solid #e4ac54}
-QLineEdit, QDoubleSpinBox, QSpinBox, QComboBox, QPlainTextEdit {background:#0e1b22;border:1px solid #3a4f5a;border-radius:4px;padding:4px}
-QSlider::groove:horizontal {height:5px;background:#324a56;border-radius:2px}
-QSlider::handle:horizontal {background:#efbd6e;width:13px;margin:-4px 0;border-radius:3px}
-QSplitter::handle {background:#15252d}
-QTabWidget::pane {border:1px solid #2e4149;background:#121d23}
-QTabBar::tab {background:#142128;color:#abbcc0;padding:6px 10px;border:1px solid #2e4149}
-QTabBar::tab:selected {background:#31444b;color:#ffe0a1}
-QDockWidget {color:#e8e5d9;titlebar-close-icon:none}
-QCheckBox {color:#c0d5db}
-QProgressBar {border:1px solid #2e4149;background:#0e1b22;text-align:center}
-QProgressBar::chunk {background:#e4ac54}
+QWidget {background:#0f171c; color:#e7e4d8; font-family:'DejaVu Sans'; font-size:12px}
+QMainWindow {background:#0f171c}
+QMenuBar, QMenu, QStatusBar {background:#121e24; color:#e7e4d8}
+QMenuBar {padding:2px 6px}
+QMenuBar::item {padding:5px 9px; border-radius:4px}
+QMenu::item {padding:6px 22px}
+QMenu::item:selected, QMenuBar::item:selected {background:#263b45}
+QFrame#panel {background:#121e24; border:1px solid #24363e; border-radius:8px}
+QStackedWidget#drawer QFrame#panel, QWidget#rightzone QFrame#panel {background:transparent; border:none; border-radius:0}
+QFrame#section {background:transparent; border:none}
+QFrame#rail {background:#0c1419; border-right:1px solid #20323a}
+QStackedWidget#drawer {background:#0f171c; border:none}
+QWidget#leftzone {background:#0c1419}
+QWidget#rightzone {background:#0f171c}
+QLabel#brand {font-family:'DejaVu Serif';font-size:17px;letter-spacing:2px;color:#f3d59a}
+QLabel#scene {color:#93a8ae;font-size:12px}
+QLabel#sectiontitle {color:#c7d8dc;font-weight:bold;font-size:11px;letter-spacing:1px}
+QLabel#viewport {background:#070d11;border:1px solid #263b45;border-radius:6px}
+QPushButton, QToolButton {background:#1a2a31; border:1px solid #314851; border-radius:6px; padding:6px 10px; min-height:18px}
+QPushButton:hover, QToolButton:hover {border-color:#d5a85c; background:#20343d}
+QPushButton:disabled, QToolButton:disabled {color:#6e8087; border-color:#26343a; background:#152127}
+QPushButton:checked, QToolButton:checked {background:#2d4149;color:#ffe0a1;border-color:#d5a85c}
+QPushButton#primary {background:#e2b566;color:#17252a;font-weight:bold;border:none;padding:8px 16px}
+QPushButton#primary:hover {background:#f0c77a}
+QToolButton#railbutton {background:transparent;border:1px solid transparent;padding:4px 2px;min-width:44px;max-width:44px;min-height:48px}
+QToolButton#railbutton:hover {background:#17262d;border-color:#2e454f}
+QToolButton#railbutton:checked {background:#21353d;border-color:#d5a85c;color:#ffe0a1}
+QListWidget {background:#0c151a;border:1px solid #24363e;border-radius:6px}
+QListWidget::item {padding:7px;border-bottom:1px solid #1b2b33}
+QListWidget::item:selected {background:#263b45;color:#ffe0a1;border-left:3px solid #d5a85c}
+QLineEdit, QDoubleSpinBox, QSpinBox, QComboBox, QPlainTextEdit {background:#0a1318;border:1px solid #314851;border-radius:6px;padding:5px 7px;min-height:18px}
+QLineEdit:focus, QDoubleSpinBox:focus, QSpinBox:focus, QComboBox:focus, QPlainTextEdit:focus {border-color:#d5a85c}
+QSlider::groove:horizontal {height:5px;background:#2a414b;border-radius:2px}
+QSlider::handle:horizontal {background:#e2b566;width:13px;margin:-4px 0;border-radius:3px}
+QSplitter::handle {background:#0d171c}
+QSplitter::handle:hover {background:#22343c}
+QTabWidget::pane {border:1px solid #24363e;background:#0f191f;border-radius:6px}
+QTabBar::tab {background:transparent;color:#93a8ae;padding:7px 10px;border-bottom:2px solid transparent}
+QTabBar::tab:selected {color:#ffe0a1;border-bottom-color:#d5a85c}
+QCheckBox {color:#b9cbcf; spacing:6px}
+QGroupBox {border:1px solid #24363e;border-radius:6px;margin-top:10px;padding-top:8px;color:#c7d8dc}
+QGroupBox::title {subcontrol-origin:margin;left:8px;padding:0 4px}
+QScrollArea {border:none;background:transparent}
+QProgressBar {border:1px solid #24363e;background:#0a1318;text-align:center;border-radius:4px}
+QProgressBar::chunk {background:#d5a85c;border-radius:3px}
+QToolTip {background:#17262d;color:#e7e4d8;border:1px solid #314851;padding:5px}
 """
 
 
@@ -71,6 +91,14 @@ _PREVIEW_SIZES = {"16:9": (854, 480), "9:16": (408, 724),
                   "1:1": (620, 620), "4:5": (496, 620)}
 _STILL_LONG_EDGE = {"16:9": 1920, "9:16": 1920, "1:1": 1440, "4:5": 1440}
 _VIDEO_LONG_EDGE = {"16:9": 1920, "9:16": 1920, "1:1": 1080, "4:5": 1080}
+
+# Keep QAction shortcuts from stealing editing keys while the user types in a
+# line edit, prompt box or search box.  Ctrl+Z/Ctrl+Y are included so the text
+# widget keeps its own undo/redo stack.
+_TEXT_SHORTCUT_KEYS = {
+    Qt.Key.Key_Space, Qt.Key.Key_Delete, Qt.Key.Key_Backspace,
+    Qt.Key.Key_Z, Qt.Key.Key_Y,
+}
 
 
 def label(text, kind="section"):
@@ -155,6 +183,8 @@ class Studio(QMainWindow):
         self.autosave = self.session.autosave
         self._pending = None
         self._pending_label = "edit"
+        self._render_scheduled = False
+        self._app_filter = None
         self.saving = False
         self.updating = False
         self.renderer = Renderer(backend)
@@ -171,7 +201,6 @@ class Studio(QMainWindow):
         self.active_layer = None
         self.current_pixmap = None
         self._auto_fit = True
-        self._preview_generation = 0
         self.preview_queue = None
         self.preview_bridge = PreviewBridge()
         self.preview_bridge.ready.connect(self._preview_ready)
@@ -179,64 +208,54 @@ class Studio(QMainWindow):
         self.autosave_timer.setInterval(10_000)
         self.autosave_timer.timeout.connect(self._autosave_tick)
         self.autosave_timer.start()
-        self.gen_queue = GenerationQueue(output_dir=self._generated_dir(),
-                                         on_change=self._gen_changed)
-        self._gen_dirty = False
+        self.gen_queue = GenerationQueue(output_dir=self._generated_dir())
 
         self.resize(1380, 900)
         self.setMinimumSize(960, 640)
         self.setWindowTitle("Frame Atelier")
         self.setAcceptDrops(True)
+        app = QApplication.instance()
+        if isinstance(app, QApplication):
+            app.installEventFilter(self)
+            self._app_filter = app
 
         core = QWidget()
         main = QVBoxLayout(core)
-        main.setContentsMargins(11, 9, 11, 7)
-        main.setSpacing(9)
-        hero = QHBoxLayout()
-        hero.addWidget(label("FRAME ATELIER", "brand"))
-        hero.addSpacing(15)
-        self.scene = label("", "scene")
-        hero.addWidget(self.scene)
-        hero.addStretch(1)
-        self.backend_tag = label(self.renderer.backend_name, "scene")
-        hero.addWidget(self.backend_tag)
-        delivery = button("Export", self.export)
-        delivery.setObjectName("primary")
-        hero.addWidget(delivery)
-        main.addLayout(hero)
+        main.setContentsMargins(8, 6, 8, 6)
+        main.setSpacing(6)
 
+        top = QHBoxLayout()
+        top.setSpacing(8)
+        top.addWidget(label("FRAME ATELIER", "brand"))
+        self.scene = label("", "scene")
+        self.scene.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.scene.setMinimumWidth(80)
+        top.addWidget(self.scene, 1)
+        self.backend_tag = label(self.renderer.backend_name, "scene")
+        top.addWidget(self.backend_tag)
         self.toolbar = Toolbar()
-        self.toolbar.newClicked.connect(self.new)
-        self.toolbar.openClicked.connect(self.open)
-        self.toolbar.saveClicked.connect(self.save)
-        self.toolbar.importClicked.connect(self.import_image)
-        self.toolbar.titleClicked.connect(self.add_title)
-        self.toolbar.maskClicked.connect(self.cutout)
-        self.toolbar.snapshotClicked.connect(self.snapshot)
-        self.toolbar.exportClicked.connect(self.export)
-        self.toolbar.packageClicked.connect(self.package)
-        self.toolbar.relinkClicked.connect(self.relink)
+        self.toolbar.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
         self.toolbar.undoClicked.connect(self.undo)
         self.toolbar.redoClicked.connect(self.redo)
         self.toolbar.fitClicked.connect(self.fit_view)
         self.toolbar.zoom100Clicked.connect(self.zoom_100)
-        self.toolbar.shortcutsClicked.connect(self.show_shortcuts)
-        self.toolbar.generateToggled.connect(self._toggle_generate)
-        self.toolbar.assetsToggled.connect(self._toggle_assets)
-        self.toolbar.llmToggled.connect(self._toggle_llm)
-        self.toolbar.guideToggled.connect(self._toggle_guide)
-        main.addWidget(self.toolbar)
+        self.toolbar.exportClicked.connect(self.export)
+        self.toolbar.settingsClicked.connect(self.open_settings)
+        top.addWidget(self.toolbar)
+        main.addLayout(top)
 
-        splitter = QSplitter()
-        main.addWidget(splitter, 1)
+        self.splitter = QSplitter(Qt.Orientation.Horizontal)
+        self.splitter.setHandleWidth(6)
+        self.splitter.setChildrenCollapsible(False)
+        main.addWidget(self.splitter, 1)
 
         self.layers_panel = LayersPanel()
         self.layers = self.layers_panel.list
-        splitter.addWidget(self.layers_panel)
 
         center = QWidget()
         cv = QVBoxLayout(center)
-        cv.setContentsMargins(1, 0, 1, 0)
+        cv.setContentsMargins(0, 0, 0, 0)
+        cv.setSpacing(4)
         self.viewport = CanvasView()
         self.viewport.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
         self.viewport.layerDragStarted.connect(self._begin_canvas_edit)
@@ -246,9 +265,11 @@ class Studio(QMainWindow):
         self.viewport.layerSelected.connect(self._select_layer)
         self.viewport.editFinished.connect(self._finish_canvas_edit)
         self.viewport.filesDropped.connect(self.import_files)
-        self.viewport.zoomChanged.connect(lambda value: self.toolbar.set_zoom_text(f"{value:.0f}%"))
+        self.viewport.zoomChanged.connect(
+            lambda value: self.toolbar.set_zoom_text(f"{value:.0f}%"))
         cv.addWidget(self.viewport, 1)
         control = QHBoxLayout()
+        control.setSpacing(6)
         self.play_btn = button("Play", self.toggle_play)
         control.addWidget(self.play_btn)
         control.addWidget(button("Restart", self.restart))
@@ -263,31 +284,109 @@ class Studio(QMainWindow):
         control.addWidget(self.aspect)
         self.tc = label("", "scene")
         control.addWidget(self.tc)
-        cv.addLayout(control)
-        splitter.addWidget(center)
-
-        right = QWidget()
-        rv = QVBoxLayout(right)
-        rv.setContentsMargins(0, 0, 0, 0)
-        self.inspector = Inspector()
-        rv.addWidget(self.inspector)
-        rv.addWidget(label("SHOT CAMERA"))
-        cam = QHBoxLayout()
-        cam.addWidget(QLabel("Drift"))
+        control.addWidget(QLabel("Drift"))
         self.camera = QDoubleSpinBox()
         self.camera.setRange(0, 2)
         self.camera.setSingleStep(.1)
         self.camera.setKeyboardTracking(False)
+        self.camera.setFixedWidth(68)
         self.camera.valueChanged.connect(self.change_camera)
-        cam.addWidget(self.camera)
-        rv.addLayout(cam)
-        rv.addWidget(label("COMPOSITING ORDER"))
-        self.graph = Graph()
-        rv.addWidget(self.graph)
-        rv.addStretch(1)
-        splitter.addWidget(right)
-        splitter.setSizes([250, 820, 300])
-        splitter.setStretchFactor(1, 1)
+        control.addWidget(self.camera)
+        cv.addLayout(control)
+        self.splitter.addWidget(center)
+
+        self.inspector = Inspector()
+        right = QWidget()
+        right.setObjectName("rightzone")
+        right.setMinimumWidth(240)
+        right.setMaximumWidth(300)
+        rv = QVBoxLayout(right)
+        rv.setContentsMargins(0, 0, 0, 0)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setWidget(self.inspector)
+        rv.addWidget(scroll)
+        self.splitter.addWidget(right)
+
+        self.gen_panel = GenPanel(self.gen_queue)
+        self.gen_panel.canvas_provider = self._canvas_png
+        self.gen_panel.layer_provider = self._layer_png
+        self.gen_panel.insertRequested.connect(self.insert_generated)
+        self.gen_panel.replaceRequested.connect(self.replace_generated)
+        self.gen_panel.statusMessage.connect(self.statusBar().showMessage)
+
+        self.llm_panel = LLMPanel(self.config)
+        self.llm_panel.set_project(self.project, self._preset())
+        self.repo_panel = RepoPanel(self.repo_manager, self.config)
+
+        left = QWidget()
+        left.setObjectName("leftzone")
+        left_layout = QHBoxLayout(left)
+        left_layout.setContentsMargins(0, 0, 0, 0)
+        left_layout.setSpacing(0)
+        rail = QFrame()
+        rail.setObjectName("rail")
+        rail.setFixedWidth(58)
+        rail_layout = QVBoxLayout(rail)
+        rail_layout.setContentsMargins(4, 6, 4, 6)
+        rail_layout.setSpacing(4)
+        self.rail_buttons = {}
+
+        def rail_button(key, text, icon, tip):
+            widget = QToolButton()
+            widget.setObjectName("railbutton")
+            widget.setText(text)
+            widget.setToolTip(tip)
+            widget.setIcon(self.style().standardIcon(icon))
+            widget.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
+            widget.setFont(QFont("DejaVu Sans", 9))
+            widget.setCheckable(True)
+            widget.setAutoRaise(True)
+            widget.setFixedSize(50, 52)
+            widget.clicked.connect(lambda _=False, name=key: self._rail_clicked(name))
+            rail_layout.addWidget(widget)
+            self.rail_buttons[key] = widget
+
+        rail_button("layers", "Layers", QStyle.StandardPixmap.SP_FileDialogListView,
+                    "Layer stack and compositing order")
+        rail_button("assets", "Assets", QStyle.StandardPixmap.SP_DirIcon,
+                    "Search stock, public-domain and local assets")
+        rail_button("generate", "Gen", QStyle.StandardPixmap.SP_ComputerIcon,
+                    "Generate images and video")
+        rail_button("llm", "AI Text", QStyle.StandardPixmap.SP_FileDialogDetailedView,
+                    "LM Studio prompt, copy and scene direction")
+        rail_layout.addStretch(1)
+        self.collapse_button = QToolButton()
+        self.collapse_button.setObjectName("railbutton")
+        self.collapse_button.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_ArrowLeft))
+        self.collapse_button.setToolTip("Collapse the side panel")
+        self.collapse_button.setAutoRaise(True)
+        self.collapse_button.setFixedSize(50, 30)
+        self.collapse_button.clicked.connect(self._hide_drawer)
+        rail_layout.addWidget(self.collapse_button)
+        left_layout.addWidget(rail)
+
+        self.drawer = QStackedWidget()
+        self.drawer.setObjectName("drawer")
+        self.drawer.setMinimumWidth(300)
+        self.drawer.setMaximumWidth(340)
+        self.drawer.addWidget(self.layers_panel)
+        self.drawer.addWidget(self.repo_panel)
+        self.drawer.addWidget(self.gen_panel)
+        self.drawer.addWidget(self.llm_panel)
+        self._drawer_names = ("layers", "assets", "generate", "llm")
+        self._drawer_open = False
+        self.drawer.hide()
+        left_layout.addWidget(self.drawer)
+        self.splitter.insertWidget(0, left)
+        self.splitter.setStretchFactor(0, 0)
+        self.splitter.setStretchFactor(1, 1)
+        self.splitter.setStretchFactor(2, 0)
+        self.splitter.setCollapsible(0, False)
+        self.splitter.setCollapsible(2, False)
+        self.splitter.setSizes([58, 1010, 240])
 
         self.timeline = Timeline()
         self.timeline.seek.connect(self.scrub.setValue)
@@ -300,40 +399,6 @@ class Studio(QMainWindow):
         self.name = self.inspector.name
         self.txt = self.inspector.txt
         self.spins = self.inspector.spins
-
-        self.gen_panel = GenPanel(self.gen_queue)
-        self.gen_panel.canvas_provider = self._canvas_png
-        self.gen_panel.layer_provider = self._layer_png
-        self.gen_panel.insertRequested.connect(self.insert_generated)
-        self.gen_panel.replaceRequested.connect(self.replace_generated)
-        self.gen_panel.statusMessage.connect(self.statusBar().showMessage)
-        self.gen_dock = QDockWidget("Generate / AI Studio", self)
-        self.gen_dock.setObjectName("genDock")
-        self.gen_dock.setWidget(self.gen_panel)
-        self.gen_dock.setAllowedAreas(Qt.DockWidgetArea.LeftDockWidgetArea | Qt.DockWidgetArea.RightDockWidgetArea)
-        self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.gen_dock)
-        self.gen_dock.hide()
-
-        self.llm_panel = LLMPanel(self.config)
-        self.llm_panel.set_project(self.project)
-        self.llm_dock = QDockWidget("AI Text (LM Studio)", self)
-        self.llm_dock.setObjectName("llmDock")
-        self.llm_dock.setWidget(self.llm_panel)
-        self.llm_dock.setAllowedAreas(Qt.DockWidgetArea.LeftDockWidgetArea | Qt.DockWidgetArea.RightDockWidgetArea)
-        self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.llm_dock)
-        self.llm_dock.hide()
-
-        self.repo_panel = RepoPanel(self.repo_manager, self.config)
-        self.repo_dock = QDockWidget("Asset Hub", self)
-        self.repo_dock.setObjectName("repoDock")
-        self.repo_dock.setWidget(self.repo_panel)
-        self.repo_dock.setAllowedAreas(Qt.DockWidgetArea.LeftDockWidgetArea | Qt.DockWidgetArea.RightDockWidgetArea)
-        self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.repo_dock)
-        self.repo_dock.hide()
-
-        self.gen_dock.visibilityChanged.connect(self.toolbar.generate.setChecked)
-        self.llm_dock.visibilityChanged.connect(self.toolbar.llm.setChecked)
-        self.repo_dock.visibilityChanged.connect(self.toolbar.assets.setChecked)
 
         self.layers_panel.selectionChanged.connect(self.inspect)
         self.layers_panel.visibilityToggled.connect(self.toggle_visibility)
@@ -370,6 +435,11 @@ class Studio(QMainWindow):
 
         self._menus()
         self.refresh()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if hasattr(self, "backend_tag"):
+            self.backend_tag.setVisible(self.width() >= 1080)
 
     # -- session mirrors ------------------------------------------------
 
@@ -416,26 +486,35 @@ class Studio(QMainWindow):
                 ("Save", "Ctrl+S", self.save),
                 ("Save as", "Ctrl+Alt+S", self.save_as),
                 ("Open Stormglass Station", "Ctrl+D", self.reset_demo),
+                ("Import media", "Ctrl+I", self.import_image),
+                ("Add title", "Ctrl+T", self.add_title),
+                ("Mask polygon", "Ctrl+M", self.cutout),
                 ("Recover autosave", None, self.recover_autosave),
                 ("Relink selected asset", "Ctrl+L", self.relink),
                 ("Package Project", "Ctrl+P", self.package),
                 ("Export video", "Ctrl+E", self.export),
-                ("Save still", "Ctrl+Shift+S", self.snapshot)):
+                ("Save still", "Ctrl+Shift+S", self.snapshot),
+                ("Settings…", "Ctrl+,", self.open_settings)):
             action(file_menu, name, key, handler)
         edit_menu = self.menuBar().addMenu("&Edit")
         for name, key, handler in (("Undo", "Ctrl+Z", self.undo),
                                    ("Redo", "Ctrl+Shift+Z", self.redo),
+                                   ("Delete layer", "Delete", self.remove_layer),
                                    ("Play/Pause", "Ctrl+Space", self.toggle_play)):
             action(edit_menu, name, key, handler)
         view_menu = self.menuBar().addMenu("&View")
         action(view_menu, "Fit to view", "Ctrl+0", self.fit_view)
         action(view_menu, "Zoom 100%", "Ctrl+1", self.zoom_100)
+        self._guide_actions = {}
         for name, key in (("Rule of thirds", "thirds"), ("Center crosshair", "center"),
                           ("Safe margins", "safe")):
             item = QAction(name, self)
             item.setCheckable(True)
             item.toggled.connect(lambda value, guide=key: self._toggle_guide(guide, value))
+            self._guide_actions[key] = item
             view_menu.addAction(item)
+        action(view_menu, "Show Layers", "Ctrl+Shift+L",
+               lambda: self._show_drawer("layers"))
         action(view_menu, "Show Generate studio", "Ctrl+G", self._show_generate)
         action(view_menu, "Show Asset Hub", "Ctrl+Shift+A", self._show_assets)
         action(view_menu, "Show AI Text", "Ctrl+Shift+T", self._show_llm)
@@ -459,17 +538,21 @@ class Studio(QMainWindow):
         if before != after:
             self.history.push(before, copy.deepcopy(after), label or self._pending_label)
         self._pending = None
-        self.session.project = self.project
-        self.session.dirty = True
+        self.session.sync(self.project)
+        if hasattr(self, "toolbar"):
+            self.toolbar.set_history_state(self.history.can_undo, self.history.can_redo)
 
     def mark_dirty(self):
-        self.session.dirty = True
+        self.session.sync(self.project)
         self.update_name()
 
     def update_name(self):
         text = self.project["title"] + ("  •" if self.dirty else "")
         self.scene.setText(text)
+        self.scene.setToolTip(text)
         self.setWindowTitle("Frame Atelier — " + text)
+        if hasattr(self, "toolbar"):
+            self.toolbar.set_history_state(self.history.can_undo, self.history.can_redo)
 
     def active(self):
         return next((layer for layer in self.project["layers"] if layer["id"] == self.active_layer), None)
@@ -509,7 +592,7 @@ class Studio(QMainWindow):
     def refresh(self):
         self._commit_pending()
         if hasattr(self, "llm_panel"):
-            self.llm_panel.set_project(self.project)
+            self.llm_panel.set_project(self.project, self._preset())
         self.updating = True
         if not self.active() and self.project["layers"]:
             self.active_layer = self.project["layers"][-1]["id"]
@@ -561,12 +644,6 @@ class Studio(QMainWindow):
         self._commit_pending()
         self.render()
 
-    def toggle_layer(self, item):
-        if self.updating:
-            return
-        self.toggle_visibility(item.data(Qt.ItemDataRole.UserRole),
-                               item.checkState() == Qt.CheckState.Checked)
-
     def change_camera(self, value):
         if not self.updating and self.project["camera"] != value:
             self.remember("Camera drift")
@@ -594,6 +671,8 @@ class Studio(QMainWindow):
 
     def _aspect_changed(self):
         self._auto_fit = True
+        if hasattr(self, "llm_panel"):
+            self.llm_panel.set_project(self.project, self._preset())
         self.render()
 
     def _preset(self):
@@ -617,8 +696,7 @@ class Studio(QMainWindow):
         if state is None:
             return
         self.project = state
-        self.session.project = self.project
-        self.session.dirty = True
+        self.session.sync(self.project)
         self.update_name()
         self.refresh()
 
@@ -628,8 +706,7 @@ class Studio(QMainWindow):
         if state is None:
             return
         self.project = state
-        self.session.project = self.project
-        self.session.dirty = True
+        self.session.sync(self.project)
         self.update_name()
         self.refresh()
 
@@ -993,7 +1070,6 @@ class Studio(QMainWindow):
             self.preview_queue = RenderQueue(self.backend, on_result=None)
         size = self._preview_size()
         frame = self.scrub.value()
-        self._preview_generation += 1
         self.preview_queue.submit(
             copy.deepcopy(self.project), frame / self.project["fps"], *size,
             callback=lambda image, error: self.preview_bridge.ready.emit(image, error))
@@ -1038,9 +1114,23 @@ class Studio(QMainWindow):
 
     def frame_change(self, _):
         if not self.updating:
-            self.render()
+            self._schedule_render()
+
+    def _schedule_render(self):
+        """Coalesce rapid slider/playback changes into one preview render."""
+        if self._render_scheduled:
+            return
+        self._render_scheduled = True
+        QTimer.singleShot(0, self._run_scheduled_render)
+
+    def _run_scheduled_render(self):
+        if not self._render_scheduled:
+            return
+        self._render_scheduled = False
+        self.render()
 
     def render(self):
+        self._render_scheduled = False
         frame = self.scrub.value()
         self.tc.setText(f"{frame / self.project['fps']:05.2f} s")
         self.timeline.frame = frame
@@ -1049,8 +1139,6 @@ class Studio(QMainWindow):
         self.timeline.rows = [(layer["name"], layer.get("visible", True), layer["kind"])
                               for layer in reversed(self.project["layers"])]
         self.timeline.update()
-        self.graph.nodes = [layer["name"] for layer in self.project["layers"] if layer.get("visible", True)]
-        self.graph.update()
         try:
             size = self._preview_size()
             image = self.renderer.render(self.project, frame / self.project["fps"], *size).convert("RGB")
@@ -1075,28 +1163,63 @@ class Studio(QMainWindow):
         self.toolbar.set_zoom_text("100%")
 
     def _toggle_guide(self, name, value):
+        value = bool(value)
         self.viewport.set_guides(name, value)
+        action = getattr(self, "_guide_actions", {}).get(name)
+        if action is not None and action.isChecked() != value:
+            action.blockSignals(True)
+            action.setChecked(value)
+            action.blockSignals(False)
 
-    def _toggle_generate(self, value):
-        self.gen_dock.setVisible(bool(value))
+    # -- left rail and single drawer -----------------------------------
+
+    def _rail_clicked(self, name):
+        if name not in self._drawer_names:
+            return
+        index = self._drawer_names.index(name)
+        if self._drawer_open and self.drawer.currentIndex() == index:
+            self._hide_drawer()
+        else:
+            self._show_drawer(name)
+
+    def _show_drawer(self, name):
+        if name not in self._drawer_names:
+            return
+        index = self._drawer_names.index(name)
+        if not self._drawer_open:
+            sizes = self.splitter.sizes()
+            target = 58 + 320
+            center = max(300, sizes[1] - (target - sizes[0]))
+            self.splitter.setSizes([target, center, sizes[2]])
+        self.drawer.setCurrentIndex(index)
+        self.drawer.show()
+        self._drawer_open = True
+        for key, widget in self.rail_buttons.items():
+            widget.setChecked(key == name)
+
+    def _hide_drawer(self):
+        if not self._drawer_open:
+            return
+        sizes = self.splitter.sizes()
+        self.drawer.hide()
+        self._drawer_open = False
+        self.splitter.setSizes([58, sizes[1] + sizes[0] - 58, sizes[2]])
+        for widget in self.rail_buttons.values():
+            widget.setChecked(False)
 
     def _show_generate(self):
-        self.gen_dock.show()
-        self.toolbar.generate.setChecked(True)
-
-    def _toggle_assets(self, value):
-        self.repo_dock.setVisible(bool(value))
-
-    def _toggle_llm(self, value):
-        self.llm_dock.setVisible(bool(value))
+        self._show_drawer("generate")
 
     def _show_assets(self):
-        self.repo_dock.show()
-        self.toolbar.assets.setChecked(True)
+        self._show_drawer("assets")
 
     def _show_llm(self):
-        self.llm_dock.show()
-        self.toolbar.llm.setChecked(True)
+        self._show_drawer("llm")
+
+    def open_settings(self):
+        dialog = SettingsDialog(self.config, self.repo_manager, self.repo_panel,
+                                self.llm_panel, self)
+        dialog.exec()
 
     def _insert_selected_result(self):
         self.gen_panel._emit_result(self.gen_panel.insertRequested)
@@ -1207,10 +1330,6 @@ class Studio(QMainWindow):
             6000)
 
     # -- generation results --------------------------------------------
-
-    def _gen_changed(self, job):
-        # Called from a worker thread; only flip a flag for the UI thread.
-        self._gen_dirty = True
 
     def insert_generated(self, paths, metadata):
         for path in paths:
@@ -1438,14 +1557,70 @@ class Studio(QMainWindow):
             "Wheel zooms; Space+drag pans; drag the layer to move; "
             "corner handles scale; the top handle rotates; Shift constrains.")
 
+    def _stop_active_exports(self) -> bool:
+        """Cancel running exports before the window closes, or keep it open."""
+        if self.thread is None and self.still_thread is None:
+            return True
+        answer = QMessageBox.question(
+            self, "Export running",
+            "An export is still running. Cancel it and quit?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No)
+        if answer != QMessageBox.StandardButton.Yes:
+            return False
+        if self.thread is not None:
+            if getattr(self, "job", None) is not None:
+                self.job.cancel.set()
+            if self.thread.isRunning() and not self.thread.wait(5000):
+                self.statusBar().showMessage("Export is still stopping; try again.", 6000)
+                return False
+            self.export_cleanup()
+        if self.still_thread is not None:
+            if self.still_job is not None:
+                self.still_job.cancel.set()
+            if self.still_thread.isRunning() and not self.still_thread.wait(5000):
+                self.statusBar().showMessage("Still export is still stopping; try again.", 6000)
+                return False
+            self.still_cleanup()
+        return True
+
+    def eventFilter(self, watched, event):
+        if event.type() == QEvent.Type.ShortcutOverride:
+            focus = QApplication.focusWidget()
+            if self._is_text_input(focus):
+                key = event.key()
+                if key in _TEXT_SHORTCUT_KEYS:
+                    if key in (Qt.Key.Key_Z, Qt.Key.Key_Y) and not (
+                            event.modifiers() & Qt.KeyboardModifier.ControlModifier):
+                        return super().eventFilter(watched, event)
+                    event.accept()
+                    return True
+        return super().eventFilter(watched, event)
+
+    def _is_text_input(self, widget) -> bool:
+        while widget is not None:
+            if isinstance(widget, (QLineEdit, QPlainTextEdit, QTextEdit,
+                                   QAbstractSpinBox)):
+                return True
+            widget = widget.parentWidget()
+        return False
+
     def closeEvent(self, event):
-        if self.thread or self.still_thread or not self.confirm():
+        if not self._stop_active_exports():
+            event.ignore()
+            return
+        if not self.confirm():
             event.ignore()
             return
         self.pause()
+        self._render_scheduled = False
         self.autosave.discard(self.path)
         if self.preview_queue is not None:
             self.preview_queue.close(1.0)
+        try:
+            self.gen_panel.shutdown()
+        except Exception:
+            pass
         try:
             self.llm_panel.shutdown()
         except Exception:
@@ -1455,9 +1630,23 @@ class Studio(QMainWindow):
         except Exception:
             pass
         try:
+            self.repo_manager.close()
+        except Exception:
+            pass
+        try:
             self.gen_queue.close(1.0)
         except Exception:
             pass
+        try:
+            self.config.save()
+        except Exception:
+            pass
+        if self._app_filter is not None:
+            try:
+                self._app_filter.removeEventFilter(self)
+            except Exception:
+                pass
+            self._app_filter = None
         if hasattr(self.renderer, "close"):
             self.renderer.close()
         event.accept()
