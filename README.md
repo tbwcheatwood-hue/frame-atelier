@@ -92,8 +92,9 @@ What `install.sh` installs (strictly per-user; no root access, background servic
 
 - Application files & private virtual environment: `~/.local/share/frame-atelier/` (`.venv/` with `PySide6-Essentials`, `Pillow`, and `moderngl`)
 - CLI launcher executable: `~/.local/bin/frame-atelier`
+- Application icons: `~/.local/share/icons/hicolor/{64x64,128x128,256x256,512x512}/apps/frame-atelier.png`
 - Application menu entry: `~/.local/share/applications/frame-atelier.desktop`
-- Optional desktop shortcut (with `--desktop`): `~/Desktop/Frame Atelier.desktop` (if your desktop blocks launchers, right-click it and choose **Allow Launching**)
+- Desktop shortcut (when `~/Desktop` exists or `--desktop` is passed): `~/Desktop/Frame-Atelier.desktop` (trusted automatically via `gio` on GNOME when available)
 
 ### Launching
 
@@ -114,7 +115,8 @@ Remove the per-user files created by `install.sh`:
 rm -rf ~/.local/share/frame-atelier \
        ~/.local/bin/frame-atelier \
        ~/.local/share/applications/frame-atelier.desktop \
-       ~/Desktop/"Frame Atelier.desktop"
+       ~/Desktop/Frame-Atelier.desktop \
+       ~/.local/share/icons/hicolor/*/apps/frame-atelier.png
 ```
 
 ---

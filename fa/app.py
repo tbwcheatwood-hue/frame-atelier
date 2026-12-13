@@ -3,12 +3,12 @@ import argparse, copy, sys, time, uuid, threading
 from pathlib import Path
 from PIL import Image, ImageDraw, ImageOps
 from PySide6.QtCore import Qt, QTimer, Signal, QObject, QThread, QEvent, QPoint, QRect, QSize, QStandardPaths
-from PySide6.QtGui import QAction, QColor, QFont, QImage, QPainter, QPen, QPixmap, QPolygon
+from PySide6.QtGui import QAction, QColor, QFont, QIcon, QImage, QPainter, QPen, QPixmap, QPolygon
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QLabel, QListWidget, QListWidgetItem,
  QPushButton, QToolButton, QFrame, QHBoxLayout, QVBoxLayout, QFormLayout, QSplitter, QSlider, QDoubleSpinBox,
  QLineEdit, QComboBox, QFileDialog, QMessageBox, QInputDialog, QProgressDialog, QSizePolicy)
 from fa import __version__
-from fa.demo import make_demo
+from fa.demo import ASSETS, make_demo
 from fa.model import load_project, save_project, missing_assets
 from fa.render import Renderer, export_mp4, ExportCancelled
 
@@ -411,6 +411,8 @@ def main():
         export_mp4(make_demo(),args.render_demo,*( (1080,1920) if args.portrait else (1920,1080)),backend=args.backend)
         return
     app=QApplication([sys.argv[0]]);app.setApplicationName("Frame Atelier");app.setOrganizationName("Frame Atelier")
+    icon_path=ASSETS/"icon"/"frame-atelier-256.png"
+    if icon_path.is_file():app.setWindowIcon(QIcon(str(icon_path)))
     app.setStyle("Fusion");app.setStyleSheet(STYLE)
     win=Studio(args.backend)
     if args.project:
