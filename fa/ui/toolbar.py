@@ -23,6 +23,8 @@ class Toolbar(QWidget):
     zoom100Clicked = Signal()
     shortcutsClicked = Signal()
     generateToggled = Signal(bool)
+    assetsToggled = Signal(bool)
+    llmToggled = Signal(bool)
     guideToggled = Signal(str, bool)
 
     def __init__(self):
@@ -63,6 +65,14 @@ class Toolbar(QWidget):
             box = QCheckBox(label)
             box.toggled.connect(lambda value, key=name: self.guideToggled.emit(key, value))
             layout.addWidget(box)
+        self.assets = QPushButton("Assets")
+        self.assets.setCheckable(True)
+        self.assets.toggled.connect(self.assetsToggled.emit)
+        layout.addWidget(self.assets)
+        self.llm = QPushButton("AI Text")
+        self.llm.setCheckable(True)
+        self.llm.toggled.connect(self.llmToggled.emit)
+        layout.addWidget(self.llm)
         self.generate = QPushButton("Generate")
         self.generate.setCheckable(True)
         self.generate.toggled.connect(self.generateToggled.emit)

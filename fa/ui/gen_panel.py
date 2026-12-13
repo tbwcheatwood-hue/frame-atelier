@@ -157,12 +157,14 @@ class GenPanel(QFrame):
     replaceRequested = Signal(list, dict)
     statusMessage = Signal(str)
     defaultsChanged = Signal()
+    enhanceRequested = Signal(str)
 
     def __init__(self, queue, parent=None):
         super().__init__(parent)
         self.queue = queue
         self.canvas_provider = None
         self.layer_provider = None
+        self.pre_generate = None
         self._project = None
         self._selected_job = None
         self._loaded_video = None
@@ -208,6 +210,9 @@ class GenPanel(QFrame):
         form.addRow("Mode", self.image_mode)
         self.image_prompt = _prompt_edit()
         form.addRow("Prompt", self.image_prompt)
+        self.image_enhance = QPushButton("Enhance with LM Studio")
+        self.image_enhance.clicked.connect(lambda: self.enhanceRequested.emit("t2i"))
+        form.addRow("", self.image_enhance)
         self.image_negative = _prompt_edit()
         form.addRow("Negative", self.image_negative)
         self.image_model = QLineEdit()
@@ -260,6 +265,9 @@ class GenPanel(QFrame):
         form.addRow("Mode", self.video_mode)
         self.video_prompt = _prompt_edit()
         form.addRow("Prompt", self.video_prompt)
+        self.video_enhance = QPushButton("Enhance with LM Studio")
+        self.video_enhance.clicked.connect(lambda: self.enhanceRequested.emit("t2v"))
+        form.addRow("", self.video_enhance)
         self.video_negative = _prompt_edit()
         form.addRow("Negative", self.video_negative)
         self.video_model = QLineEdit()
@@ -401,6 +409,28 @@ class GenPanel(QFrame):
             return "i2v" if self.video_mode.currentIndex() == 1 else "t2v"
         return "t2i"
 
+    def current_prompt(self, mode: str | None = None) -> str:
+        mode = mode or self._mode()
+        widget = self.video_prompt if mode in ("t2v", "i2v") else self.image_prompt
+        return widget.toPlainText().strip()
+
+    def apply_enhanced_prompt(self, mode: str, positive: str, negative: str):
+        video = mode in ("t2v", "i2v")
+        (self.video_prompt if video else self.image_prompt).setPlainText(positive or "")
+        (self.video_negative if video else self.image_negative).setPlainText(negative or "")
+        self.status.setText("Enhanced prompt applied from LM Studio.")
+
+    def send_to_mode(self, mode: str):
+        if mode == "i2i":
+            self.tabs.setCurrentIndex(0)
+            self.image_mode.setCurrentIndex(1)
+            self.image_init.setCurrentIndex(1)
+            self.status.setText("Selected asset is ready for Img2Img.")
+        elif mode == "i2v":
+            self.tabs.setCurrentIndex(1)
+            self.video_mode.setCurrentIndex(1)
+            self.status.setText("Selected asset is ready for I2V.")
+
     def _canvas(self, layer_only=False):
         provider = self.layer_provider if layer_only else self.canvas_provider
         if provider is None:
@@ -448,6 +478,11 @@ class GenPanel(QFrame):
             request.init_image = data
             if match:
                 request.width, request.height = int(width), int(height)
+        if callable(self.pre_generate):
+            try:
+                self.pre_generate(mode)
+            except Exception:
+                pass
         job = self.queue.submit(request, settings)
         self._selected_job = job.id
         self.tabs.setCurrentIndex(2)

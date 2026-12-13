@@ -22,14 +22,17 @@ from PySide6.QtWidgets import (QApplication, QComboBox, QDialog, QDialogButtonBo
                                QSplitter, QToolButton, QVBoxLayout, QWidget)
 
 from fa import __version__
+from fa.config import AppConfig
 from fa.contracts import aspect_size, default_effects, normalize_layer, SCHEMA_VERSION
 from fa.demo import ASSETS, make_demo
 from fa.gen import GenerationQueue
 from fa.model import (ProjectError, effective_locked, load_project, migrate_project,
                       missing_assets, package_project, relink_asset, save_project)
 from fa.render import ExportCancelled, RenderQueue, Renderer, export_still, export_video, export_mp4
+from fa.repos import RepoManager
 from fa.state.session import StudioSession
-from fa.ui import CanvasView, GenPanel, Graph, Inspector, LayersPanel, MaskPad, Timeline, Toolbar
+from fa.ui import (CanvasView, GenPanel, Graph, Inspector, LayersPanel, LLMPanel,
+                   MaskPad, RepoPanel, Timeline, Toolbar)
 
 STYLE = """
 QWidget {background:#10191e; color:#e8e5d9; font-family:'DejaVu Sans'; font-size:12px}
@@ -143,6 +146,9 @@ class Studio(QMainWindow):
     def __init__(self, backend="auto"):
         super().__init__()
         self.backend = backend
+        self.config = AppConfig()
+        self.repo_manager = RepoManager(self.config.repo_settings())
+        self._enhance_mode = "t2i"
         self.session = StudioSession(make_demo())
         self.project = self.session.project
         self.history = self.session.history
@@ -216,6 +222,8 @@ class Studio(QMainWindow):
         self.toolbar.zoom100Clicked.connect(self.zoom_100)
         self.toolbar.shortcutsClicked.connect(self.show_shortcuts)
         self.toolbar.generateToggled.connect(self._toggle_generate)
+        self.toolbar.assetsToggled.connect(self._toggle_assets)
+        self.toolbar.llmToggled.connect(self._toggle_llm)
         self.toolbar.guideToggled.connect(self._toggle_guide)
         main.addWidget(self.toolbar)
 
@@ -306,6 +314,27 @@ class Studio(QMainWindow):
         self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.gen_dock)
         self.gen_dock.hide()
 
+        self.llm_panel = LLMPanel(self.config)
+        self.llm_panel.set_project(self.project)
+        self.llm_dock = QDockWidget("AI Text (LM Studio)", self)
+        self.llm_dock.setObjectName("llmDock")
+        self.llm_dock.setWidget(self.llm_panel)
+        self.llm_dock.setAllowedAreas(Qt.DockWidgetArea.LeftDockWidgetArea | Qt.DockWidgetArea.RightDockWidgetArea)
+        self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.llm_dock)
+        self.llm_dock.hide()
+
+        self.repo_panel = RepoPanel(self.repo_manager, self.config)
+        self.repo_dock = QDockWidget("Asset Hub", self)
+        self.repo_dock.setObjectName("repoDock")
+        self.repo_dock.setWidget(self.repo_panel)
+        self.repo_dock.setAllowedAreas(Qt.DockWidgetArea.LeftDockWidgetArea | Qt.DockWidgetArea.RightDockWidgetArea)
+        self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.repo_dock)
+        self.repo_dock.hide()
+
+        self.gen_dock.visibilityChanged.connect(self.toolbar.generate.setChecked)
+        self.llm_dock.visibilityChanged.connect(self.toolbar.llm.setChecked)
+        self.repo_dock.visibilityChanged.connect(self.toolbar.assets.setChecked)
+
         self.layers_panel.selectionChanged.connect(self.inspect)
         self.layers_panel.visibilityToggled.connect(self.toggle_visibility)
         self.layers_panel.moveRequested.connect(self.move_layer)
@@ -319,6 +348,25 @@ class Studio(QMainWindow):
         self.inspector.changed.connect(self.apply_props)
         self.inspector.lockToggled.connect(self.set_lock)
         self.inspector.soloToggled.connect(self.set_solo)
+        self.inspector.copyRequested.connect(self.llm_panel.generate_copy)
+
+        self.gen_panel.enhanceRequested.connect(self._enhance_generation_prompt)
+        self.gen_panel.pre_generate = self._pre_generate
+
+        self.llm_panel.promptReady.connect(self._apply_enhanced_prompt)
+        self.llm_panel.copyReady.connect(self.inspector.apply_generated_copy)
+        self.llm_panel.sceneReady.connect(self._scene_ready)
+        self.llm_panel.queriesReady.connect(self._apply_repo_keywords)
+        self.llm_panel.statusMessage.connect(self.statusBar().showMessage)
+
+        self.repo_panel.insertRequested.connect(self.insert_repo_assets)
+        self.repo_panel.replaceRequested.connect(self.replace_with_asset)
+        self.repo_panel.img2imgRequested.connect(
+            lambda asset: self._send_asset_to_generation(asset, "i2i"))
+        self.repo_panel.i2vRequested.connect(
+            lambda asset: self._send_asset_to_generation(asset, "i2v"))
+        self.repo_panel.keywordsRequested.connect(self.llm_panel.repo_keywords)
+        self.repo_panel.statusMessage.connect(self.statusBar().showMessage)
 
         self._menus()
         self.refresh()
@@ -389,6 +437,8 @@ class Studio(QMainWindow):
             item.toggled.connect(lambda value, guide=key: self._toggle_guide(guide, value))
             view_menu.addAction(item)
         action(view_menu, "Show Generate studio", "Ctrl+G", self._show_generate)
+        action(view_menu, "Show Asset Hub", "Ctrl+Shift+A", self._show_assets)
+        action(view_menu, "Show AI Text", "Ctrl+Shift+T", self._show_llm)
         gen_menu = self.menuBar().addMenu("&Generate")
         action(gen_menu, "Free VRAM", None, self.free_vram)
         action(gen_menu, "Insert selected result", None, self._insert_selected_result)
@@ -458,6 +508,8 @@ class Studio(QMainWindow):
 
     def refresh(self):
         self._commit_pending()
+        if hasattr(self, "llm_panel"):
+            self.llm_panel.set_project(self.project)
         self.updating = True
         if not self.active() and self.project["layers"]:
             self.active_layer = self.project["layers"][-1]["id"]
@@ -1032,11 +1084,127 @@ class Studio(QMainWindow):
         self.gen_dock.show()
         self.toolbar.generate.setChecked(True)
 
+    def _toggle_assets(self, value):
+        self.repo_dock.setVisible(bool(value))
+
+    def _toggle_llm(self, value):
+        self.llm_dock.setVisible(bool(value))
+
+    def _show_assets(self):
+        self.repo_dock.show()
+        self.toolbar.assets.setChecked(True)
+
+    def _show_llm(self):
+        self.llm_dock.show()
+        self.toolbar.llm.setChecked(True)
+
     def _insert_selected_result(self):
         self.gen_panel._emit_result(self.gen_panel.insertRequested)
 
     def free_vram(self):
         self.gen_panel.free_vram()
+
+    # -- AI text and asset hub wiring ----------------------------------
+
+    def _enhance_generation_prompt(self, mode):
+        prompt = self.gen_panel.current_prompt(mode)
+        if not prompt:
+            self.statusBar().showMessage("Add a prompt before asking LM Studio.", 5000)
+            return
+        self._enhance_mode = mode
+        self.llm_panel.enhance_prompt(
+            prompt, "video" if mode in ("t2v", "i2v") else "image")
+        self._show_llm()
+
+    def _apply_enhanced_prompt(self, positive, negative):
+        self.gen_panel.apply_enhanced_prompt(self._enhance_mode, positive, negative)
+        self.statusBar().showMessage("Enhanced prompt applied.", 6000)
+
+    def _pre_generate(self, mode):
+        if hasattr(self, "llm_panel") and self.llm_panel.unload_before.isChecked():
+            self.statusBar().showMessage("Releasing LM Studio VRAM before generation…", 4000)
+            self.llm_panel.unload_for_generation()
+
+    def _scene_ready(self, text):
+        first = (text or "").strip().splitlines()
+        self.statusBar().showMessage(first[0][:180] if first else "Scene direction ready.", 8000)
+        self._show_llm()
+
+    def _apply_repo_keywords(self, queries):
+        self._show_assets()
+        self.repo_panel.apply_keywords(queries)
+
+    def insert_repo_assets(self, assets):
+        assets = list(assets or [])
+        root = Path(self.path).parent if self.path else Path.cwd()
+        target_dir = (root / "assets" / "imported").resolve()
+        inserted = 0
+        for asset in assets:
+            try:
+                existing = Path(asset.local_path) if asset.local_path else None
+                if existing and existing.is_file() and existing.resolve().parent == target_dir:
+                    path = existing
+                else:
+                    path = self.repo_manager.download_to_project(asset, root)
+                meta = self.repo_manager.asset_metadata(asset, path)
+            except Exception as exc:
+                self.err(exc)
+                continue
+            self.add_layer(
+                "image", (asset.title or "Stock image")[:100], path=str(path),
+                attribution=meta.get("attribution", ""),
+                source=meta.get("source", asset.source),
+                source_url=meta.get("page_url", ""),
+                license=meta.get("license", ""),
+                author=meta.get("author", ""),
+                asset_metadata=meta)
+            inserted += 1
+        if inserted:
+            self.statusBar().showMessage(f"Imported {inserted} asset(s) into the project.", 6000)
+        return inserted
+
+    def replace_with_asset(self, asset):
+        layer = self.active()
+        if layer is None or layer.get("kind") == "group":
+            self.statusBar().showMessage("Select an image or video layer to replace.", 5000)
+            return
+        root = Path(self.path).parent if self.path else Path.cwd()
+        try:
+            path = self.repo_manager.download_to_project(asset, root)
+            meta = self.repo_manager.asset_metadata(asset, path)
+        except Exception as exc:
+            self.err(exc)
+            return
+        self.remember("Replace with stock asset")
+        layer.update({
+            "kind": "image", "path": str(path), "mask_path": None,
+            "attribution": meta.get("attribution", ""),
+            "source": meta.get("source", asset.source),
+            "source_url": meta.get("page_url", ""),
+            "license": meta.get("license", ""),
+            "author": meta.get("author", ""),
+            "asset_metadata": meta,
+        })
+        for key in ("fps", "loop_mode", "trim_in", "trim_out", "generation_metadata"):
+            layer.pop(key, None)
+        self._commit_pending()
+        self.refresh()
+        self.statusBar().showMessage(f"Replaced layer with {asset.title or 'stock asset'}.", 6000)
+
+    def _send_asset_to_generation(self, asset, mode):
+        active = self.active()
+        local = Path(asset.local_path) if asset.local_path else None
+        already_active = bool(
+            active and active.get("kind") == "image" and active.get("path")
+            and local and local.is_file()
+            and Path(active["path"]).resolve() == local.resolve())
+        if not already_active and not self.insert_repo_assets([asset]):
+            return
+        self.gen_panel.send_to_mode(mode)
+        self._show_generate()
+        self.statusBar().showMessage(
+            f"Sent {asset.title or 'asset'} to {'Img2Img' if mode == 'i2i' else 'I2V'}.",
+            6000)
 
     # -- generation results --------------------------------------------
 
@@ -1266,6 +1434,7 @@ class Studio(QMainWindow):
             "<b>Ctrl+Z</b> undo<br><b>Ctrl+Shift+Z</b> redo<br>"
             "<b>Ctrl+Space</b> play / pause<br><b>Ctrl+0</b> fit to view<br>"
             "<b>Ctrl+1</b> 100% zoom<br><b>Ctrl+G</b> generate studio<br>"
+            "<b>Ctrl+Shift+A</b> asset hub<br><b>Ctrl+Shift+T</b> AI text<br>"
             "Wheel zooms; Space+drag pans; drag the layer to move; "
             "corner handles scale; the top handle rotates; Shift constrains.")
 
@@ -1277,6 +1446,14 @@ class Studio(QMainWindow):
         self.autosave.discard(self.path)
         if self.preview_queue is not None:
             self.preview_queue.close(1.0)
+        try:
+            self.llm_panel.shutdown()
+        except Exception:
+            pass
+        try:
+            self.repo_panel.shutdown()
+        except Exception:
+            pass
         try:
             self.gen_queue.close(1.0)
         except Exception:

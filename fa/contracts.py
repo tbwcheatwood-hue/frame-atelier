@@ -23,6 +23,15 @@ LAYER_KINDS = ("image", "text", "video", "group")
 BLEND_MODES = ("normal", "multiply", "screen", "overlay", "soft_light", "add")
 LOOP_MODES = ("loop", "pingpong", "once")
 GEN_MODES = ("t2i", "i2i", "t2v", "i2v")
+REPO_SOURCES = ("wikimedia", "openverse", "nasa", "local",
+                "unsplash", "pexels", "pixabay")
+REPO_LABELS = {
+    "wikimedia": "Wikimedia", "openverse": "Openverse", "nasa": "NASA",
+    "local": "Local Library", "unsplash": "Unsplash", "pexels": "Pexels",
+    "pixabay": "Pixabay",
+}
+ORIENTATIONS = ("all", "landscape", "portrait", "square")
+LICENSE_FILTERS = ("all", "public_domain", "cc", "commercial", "unknown")
 ASPECT_PRESETS: dict[str, tuple[int, int]] = {
     "16:9": (16, 9),
     "9:16": (9, 16),
@@ -155,6 +164,104 @@ def layer_value(layer: dict[str, Any], key: str, default: Any = None) -> Any:
 
 def video_value(layer: dict[str, Any], key: str) -> Any:
     return layer.get(key, VIDEO_DEFAULTS.get(key))
+
+
+# ---------------------------------------------------------------------------
+# Multi-repo image hub contracts
+# ---------------------------------------------------------------------------
+
+@dataclasses.dataclass
+class RemoteAsset:
+    """One normalised result from any image repository."""
+    id: str
+    source: str
+    title: str = ""
+    author: str = ""
+    license: str = ""
+    attribution: str = ""
+    width: int = 0
+    height: int = 0
+    thumb_url: str = ""
+    full_url: str = ""
+    tags: list[str] = dataclasses.field(default_factory=list)
+    page_url: str = ""
+    local_path: str | None = None
+    extra: dict[str, Any] = dataclasses.field(default_factory=dict)
+
+    @property
+    def dimensions(self) -> str:
+        return f"{self.width} × {self.height}" if self.width and self.height else "unknown size"
+
+    @property
+    def orientation(self) -> str:
+        if not self.width or not self.height:
+            return "all"
+        if self.width > self.height:
+            return "landscape"
+        if self.width < self.height:
+            return "portrait"
+        return "square"
+
+    def to_dict(self) -> dict[str, Any]:
+        return dataclasses.asdict(self)
+
+    @classmethod
+    def from_dict(cls, value: Any) -> "RemoteAsset":
+        if isinstance(value, cls):
+            return value
+        if not isinstance(value, dict):
+            raise ValueError("asset must be an object")
+        known = {field.name for field in dataclasses.fields(cls)}
+        return cls(**{k: v for k, v in value.items() if k in known})
+
+
+@dataclasses.dataclass
+class RepoSearchResult:
+    query: str = ""
+    page: int = 1
+    per_page: int = 24
+    assets: list[RemoteAsset] = dataclasses.field(default_factory=list)
+    errors: dict[str, str] = dataclasses.field(default_factory=dict)
+    total: int | None = None
+    has_more: bool = False
+    sources: list[str] = dataclasses.field(default_factory=list)
+
+
+# ---------------------------------------------------------------------------
+# Local LM Studio text contracts
+# ---------------------------------------------------------------------------
+
+@dataclasses.dataclass
+class LLMConfig:
+    base_url: str = "http://127.0.0.1:1234"
+    api_token: str = ""
+    model: str = ""
+    temperature: float = 0.7
+    max_tokens: int = 512
+    timeout: float = 120.0
+    streaming: bool = True
+    unload_before_generation: bool = True
+
+    def to_dict(self) -> dict[str, Any]:
+        return dataclasses.asdict(self)
+
+    @classmethod
+    def from_dict(cls, value: Any) -> "LLMConfig":
+        if isinstance(value, cls):
+            return value
+        if not isinstance(value, dict):
+            return cls()
+        known = {field.name for field in dataclasses.fields(cls)}
+        return cls(**{k: v for k, v in value.items() if k in known})
+
+
+@dataclasses.dataclass
+class LLMResponse:
+    text: str = ""
+    model: str = ""
+    usage: dict[str, Any] = dataclasses.field(default_factory=dict)
+    finish_reason: str = ""
+    raw: dict[str, Any] = dataclasses.field(default_factory=dict)
 
 
 # ---------------------------------------------------------------------------
@@ -333,7 +440,8 @@ class History:
 
 
 # ---------------------------------------------------------------------------
-# GUI callback contracts.  ``fa.gen`` and ``fa.state`` never import Qt.
+# GUI callback contracts.  ``fa.gen``, ``fa.repos``, ``fa.llm`` and
+# ``fa.state`` never import Qt.
 # ---------------------------------------------------------------------------
 
 OnChange = Callable[[Any], None]

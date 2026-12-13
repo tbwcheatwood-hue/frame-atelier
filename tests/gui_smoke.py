@@ -61,6 +61,38 @@ with tempfile.TemporaryDirectory() as d:
     assert ui.gen_panel and ui.gen_panel.tabs.count()==4
     assert ui.gen_panel.backend.count()==3 and ui.gen_panel.jobs_list.count()==0
     assert ui.inspector.blend.count()==6 and len(ui.inspector.effects)==4
+    assert ui.repo_panel and ui.repo_panel.repo_filter.count()==8
+    assert ui.repo_panel.orientation.count()==4
+    assert ui.llm_panel and ui.llm_panel.workflow.count()==5
+    assert ui.llm_panel.unload_before.isChecked()
+    assert hasattr(ui.gen_panel,"image_enhance") and hasattr(ui.gen_panel,"video_enhance")
+    assert ui.toolbar.assets and ui.toolbar.llm
+    ui._show_assets(); ui._show_llm(); app.processEvents()
+    assert not ui.repo_dock.isHidden() and not ui.llm_dock.isHidden()
+    calls=[]
+    ui.llm_panel._start=lambda workflow,payload: (calls.append((workflow,payload)), None)[1]
+    ui.gen_panel.image_prompt.setPlainText("storm city")
+    ui.gen_panel.enhanceRequested.emit("t2i")
+    assert calls[-1][0]=="prompt_enhancer" and calls[-1][1]["mode"]=="image"
+    ui.llm_panel.promptReady.emit("A storm city","blur")
+    assert ui.gen_panel.image_prompt.toPlainText()=="A storm city"
+    choose("title")
+    assert ui.inspector.copy_button.isEnabled()
+    ui.inspector.copyRequested.emit("short title")
+    assert calls[-1][0]=="title_copy"
+    ui.llm_panel.copyReady.emit("NEW TITLE")
+    assert ui.active().get("text")=="NEW TITLE"
+    ui.repo_panel.search_edit.setText("neon station")
+    ui.repo_panel._request_keywords()
+    assert calls[-1][0]=="repo_query"
+    ui.repo_panel.search=lambda: None
+    ui.llm_panel.queriesReady.emit(["neon station"])
+    assert ui.repo_panel.search_edit.text()=="neon station"
+    unloads=[]
+    ui.llm_panel.unload_for_generation=lambda: unloads.append(True) or True
+    ui.llm_panel.unload_before.setChecked(True)
+    ui._pre_generate("t2i")
+    assert unloads==[True]
     ui.viewport.set_guides("thirds",True); ui.viewport.set_guides("center",True)
     ui.viewport.set_guides("safe",True)
     ui.zoom_100(); ui.fit_view(); app.processEvents()

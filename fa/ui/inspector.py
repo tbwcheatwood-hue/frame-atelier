@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDoubleSpinBox, QFormLayout, QFrame,
-                               QHBoxLayout, QLabel, QLineEdit, QVBoxLayout)
+                               QHBoxLayout, QLabel, QLineEdit, QPushButton, QVBoxLayout)
 
 from fa.contracts import BLEND_MODES, default_effects
 
@@ -31,6 +31,7 @@ class Inspector(QFrame):
     changed = Signal()
     lockToggled = Signal(bool)
     soloToggled = Signal(bool)
+    copyRequested = Signal(str)
 
     def __init__(self):
         super().__init__()
@@ -49,6 +50,10 @@ class Inspector(QFrame):
         self.txt.setMaxLength(180)
         self.txt.editingFinished.connect(self._emit)
         form.addRow("Title", self.txt)
+        self.copy_button = QPushButton("Generate Copy with LM Studio")
+        self.copy_button.setToolTip("Ask LM Studio for a title or tagline for this text layer.")
+        self.copy_button.clicked.connect(self._request_copy)
+        form.addRow("", self.copy_button)
         self.spins = {}
         for prop, label, low, high, step, default in (
                 ("opacity", "Opacity", 0, 1, .05, 1.0),
@@ -134,8 +139,21 @@ class Inspector(QFrame):
         if not self._updating:
             self.soloToggled.emit(value)
 
+    def _request_copy(self):
+        brief = (self.txt.text().strip() or self.name.text().strip()
+                 or "A cinematic title")
+        self.copyRequested.emit(brief)
+
+    def apply_generated_copy(self, text: str):
+        if not text:
+            return
+        self.txt.setText(str(text))
+        self._emit()
+
     def set_enabled(self, enabled):
         self.body.setEnabled(enabled)
+        is_text = bool(self._layer is not None and self._layer.get("kind") == "text")
+        self.copy_button.setEnabled(bool(enabled and is_text))
         for spin in self.effects.values():
             spin.setEnabled(enabled)
         for spin in self.tint:
@@ -152,6 +170,7 @@ class Inspector(QFrame):
             self.name.setText(str(layer.get("name", "")))
             self.txt.setText(str(layer.get("text", "")))
             self.txt.setEnabled(layer.get("kind") == "text")
+            self.copy_button.setEnabled(layer.get("kind") == "text")
             for key, spin in self.spins.items():
                 spin.setValue(float(layer.get(key, spin.default)))
             self.blend.setCurrentText(str(layer.get("blend_mode", "normal")))
