@@ -228,6 +228,110 @@ class ComfyUIBackend(GenerationBackend):
     def list_checkpoints(self, settings: GenSettings | None = None) -> list[str]:
         return self._checkpoint_list(settings) or []
 
+    def _lora_list(self, settings: GenSettings | None = None) -> list[str] | None:
+        """Return installed LoRAs, or ``None`` when ComfyUI cannot say."""
+        info = self.object_info("LoraLoader", settings)
+        node = info.get("LoraLoader") if isinstance(info, dict) else None
+        if not isinstance(node, dict):
+            full = self.object_info(None, settings)
+            node = full.get("LoraLoader") if isinstance(full, dict) else None
+        if not isinstance(node, dict):
+            return None
+        required = (node.get("input") or {}).get("required") or {}
+        entry = required.get("lora_name")
+        if isinstance(entry, (list, tuple)) and entry and isinstance(entry[0], list):
+            return [str(item).strip() for item in entry[0] if str(item).strip()]
+        return None
+
+    def list_loras(self, settings: GenSettings | None = None) -> list[str]:
+        """Return installed LoRA names, or an empty list when unsure."""
+        return self._lora_list(settings) or []
+
+    @staticmethod
+    def _installed_lora(requested: str, available: list[str]) -> str | None:
+        """Match an installed LoRA exactly, then case-insensitively."""
+        if requested in available:
+            return requested
+        lowered = requested.lower()
+        for name in available:
+            if name.lower() == lowered:
+                return name
+        return None
+
+    @staticmethod
+    def _next_node_id(graph: dict[str, Any]) -> str:
+        numbers = [int(str(key)) for key in graph if str(key).isdigit()]
+        candidate = max(numbers, default=0) + 1
+        while str(candidate) in graph:
+            candidate += 1
+        return str(candidate)
+
+    def apply_lora(self, graph: dict[str, Any], request: GenRequest,
+                   settings: GenSettings | None = None) -> str | None:
+        """Wire the requested LoRA into an API graph and return its name.
+
+        An existing ``LoraLoader`` is updated in place. Otherwise one is
+        inserted after the checkpoint loader, and the model and clip links
+        that pointed at the checkpoint are moved to the new node.
+        """
+        requested = str(getattr(request, "lora", "") or "").strip()
+        if not requested:
+            return None
+        strength = _clamp_float(getattr(request, "lora_strength", 1.0), 0.0, 2.0, 1.0)
+        available = self._lora_list(settings)
+        chosen = requested
+        if available is not None:
+            match = self._installed_lora(requested, available)
+            if match is None:
+                shown = ", ".join(available[:12])
+                if len(available) > 12:
+                    shown += f", +{len(available) - 12} more"
+                raise BackendError(
+                    f"LoRA not installed in ComfyUI/models/loras: {requested!r}. "
+                    + ("Installed: " + shown if shown else "No LoRAs are installed."))
+            chosen = match
+        existing = [node for node in graph.values()
+                    if isinstance(node, dict) and node.get("class_type") == "LoraLoader"]
+        if existing:
+            for node in existing:
+                inputs = node.setdefault("inputs", {})
+                inputs["lora_name"] = chosen
+                inputs["strength_model"] = strength
+                inputs["strength_clip"] = strength
+            return chosen
+        loaders = [(str(node_id), node) for node_id, node in graph.items()
+                   if isinstance(node, dict)
+                   and node.get("class_type") == "CheckpointLoaderSimple"]
+        if not loaders:
+            raise BackendError(
+                "The workflow has no checkpoint loader to attach the LoRA to.")
+        checkpoint_id = loaders[0][0]
+        lora_id = self._next_node_id(graph)
+        graph[lora_id] = {
+            "class_type": "LoraLoader",
+            "inputs": {
+                "lora_name": chosen,
+                "strength_model": strength,
+                "strength_clip": strength,
+                "model": [checkpoint_id, 0],
+                "clip": [checkpoint_id, 1],
+            },
+        }
+        for node_id, node in graph.items():
+            if node_id == lora_id or not isinstance(node, dict):
+                continue
+            inputs = node.get("inputs")
+            if not isinstance(inputs, dict):
+                continue
+            for key, value in list(inputs.items()):
+                if not _is_link(value) or value[0] != checkpoint_id:
+                    continue
+                if value[1] == 0:
+                    inputs[key] = [lora_id, 0]
+                elif value[1] == 1:
+                    inputs[key] = [lora_id, 1]
+        return chosen
+
     def missing_nodes(self, graph: dict[str, Any],
                       settings: GenSettings | None = None) -> list[str]:
         """Return class types this ComfyUI install does not expose."""
@@ -350,6 +454,9 @@ class ComfyUIBackend(GenerationBackend):
             "motion": _clamp_float(request.motion_strength, 0.0, 4.0, 1.0),
             "duration": round(float(duration), 3),
             "mode": request.mode,
+            "lora": str(getattr(request, "lora", "") or "").strip(),
+            "lora_strength": _clamp_float(
+                getattr(request, "lora_strength", 1.0), 0.0, 2.0, 1.0),
         }
 
     def build_workflow(self, request: GenRequest, settings: GenSettings | None = None,
@@ -644,6 +751,9 @@ class ComfyUIBackend(GenerationBackend):
         checkpoint = self._resolve_checkpoint(graph, settings)
         if checkpoint:
             context["model"] = checkpoint
+        lora = self.apply_lora(graph, request, settings)
+        if lora:
+            context["lora"] = lora
         builtin = WORKFLOW_DIR / f"{request.mode}.json"
         custom = source == "inline" or Path(source).resolve() != builtin.resolve()
         if request.mode in ("t2v", "i2v") or custom:
@@ -745,6 +855,8 @@ class ComfyUIBackend(GenerationBackend):
             "fps": context["fps"] if request.mode in ("t2v", "i2v") else None,
             "duration": context["duration"] if request.mode in ("t2v", "i2v") else None,
             "workflow": source,
+            "lora": context["lora"] or None,
+            "lora_strength": context["lora_strength"] if context["lora"] else None,
             "created": time.time(),
         }
         return GenResult(paths=paths, metadata=metadata, seed=int(context["seed"]))

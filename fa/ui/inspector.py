@@ -2,12 +2,31 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import Signal
+from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDoubleSpinBox, QFormLayout, QFrame,
-                               QHBoxLayout, QLabel, QLineEdit, QPushButton, QSizePolicy,
-                               QVBoxLayout, QWidget)
+                               QHBoxLayout, QLabel, QLineEdit, QListWidget, QPushButton,
+                               QSizePolicy, QVBoxLayout, QWidget)
 
+from fa.anim import DEFAULT_EASE, PROP_LIMITS, clamp_value, track_for
 from fa.contracts import BLEND_MODES, default_effects
+
+TRANSFORM_SPECS = (
+    ("opacity", "Opacity", 0, 1, .05, 1.0),
+    ("depth", "Depth", -2, 2, .05, 0.0),
+    ("x", "X offset", -4, 4, .02, 0.0),
+    ("y", "Y offset", -4, 4, .02, 0.0),
+    ("scale", "Scale", .05, 10, .05, 1.0),
+    ("rotation", "Rotation", -180, 180, 1.0, 0.0),
+)
+MOTION_PROPS = ("x", "y", "scale", "rotation", "opacity", "depth")
+PROP_LABELS = {prop: label for prop, label, *_ in TRANSFORM_SPECS}
+SHORT_LABELS = {"x": "X", "y": "Y", "scale": "Scale", "rotation": "Rot",
+                "opacity": "Opacity", "depth": "Depth"}
+EASE_LABELS = (("Linear", "linear"), ("Ease in", "ease_in"),
+               ("Ease out", "ease_out"), ("Ease in/out", "ease_in_out"))
+EASE_TEXT = {value: label for label, value in EASE_LABELS}
+EASE_SHORT = {"linear": "Linear", "ease_in": "In", "ease_out": "Out",
+              "ease_in_out": "In/out"}
 
 
 class ScrubSpinBox(QDoubleSpinBox):
@@ -33,6 +52,8 @@ class Inspector(QFrame):
     lockToggled = Signal(bool)
     soloToggled = Signal(bool)
     copyRequested = Signal(str)
+    keyframesChanged = Signal(str, list)
+    seekRequested = Signal(float)
 
     def __init__(self):
         super().__init__()
@@ -40,6 +61,7 @@ class Inspector(QFrame):
         self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self._updating = False
         self._layer = None
+        self._time = 0.0
         outer = QVBoxLayout(self)
         outer.setContentsMargins(10, 10, 10, 10)
         outer.setSpacing(8)
@@ -84,17 +106,72 @@ class Inspector(QFrame):
 
         self.transform_section, transform_form = self._section(body, "TRANSFORM")
         self.spins = {}
-        for prop, label, low, high, step, default in (
-                ("opacity", "Opacity", 0, 1, .05, 1.0),
-                ("depth", "Depth", -2, 2, .05, 0.0),
-                ("x", "X offset", -4, 4, .02, 0.0),
-                ("y", "Y offset", -4, 4, .02, 0.0),
-                ("scale", "Scale", .05, 10, .05, 1.0),
-                ("rotation", "Rotation", -180, 180, 1.0, 0.0)):
+        self.key_buttons = {}
+        for prop, label, low, high, step, default in TRANSFORM_SPECS:
             spin = ScrubSpinBox(low, high, step, default)
             spin.valueChanged.connect(self._emit)
             self.spins[prop] = spin
-            transform_form.addRow(label, spin)
+            row = QWidget()
+            row_layout = QHBoxLayout(row)
+            row_layout.setContentsMargins(0, 0, 0, 0)
+            row_layout.setSpacing(4)
+            row_layout.addWidget(spin, 1)
+            key_button = QPushButton("◆")
+            key_button.setFixedWidth(30)
+            key_button.setToolTip(f"Add or update a {label} key at the playhead.")
+            key_button.setAccessibleName(f"Add {label} keyframe")
+            key_button.clicked.connect(lambda _=False, p=prop: self._add_key(p))
+            self.key_buttons[prop] = key_button
+            row_layout.addWidget(key_button)
+            transform_form.addRow(label, row)
+
+        self.motion_section, motion_form = self._section(body, "MOTION")
+        self.motion_hint = QLabel("")
+        self.motion_hint.setWordWrap(True)
+        self.motion_hint.setObjectName("scene")
+        motion_form.addRow(self.motion_hint)
+        self.motion_prop = QComboBox()
+        for prop in MOTION_PROPS:
+            self.motion_prop.addItem(PROP_LABELS[prop], prop)
+        self.motion_prop.currentIndexChanged.connect(lambda _: self._refresh_motion())
+        motion_form.addRow("Property", self.motion_prop)
+        self.motion_list = QListWidget()
+        self.motion_list.setMaximumHeight(104)
+        self.motion_list.setUniformItemSizes(True)
+        self.motion_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.motion_list.setAccessibleName("Keyframes for the selected property")
+        self.motion_list.currentRowChanged.connect(self._motion_selected)
+        motion_form.addRow(self.motion_list)
+        self.motion_time = ScrubSpinBox(0, 600, .1, 0.0, decimals=2)
+        time_row = QWidget()
+        time_layout = QHBoxLayout(time_row)
+        time_layout.setContentsMargins(0, 0, 0, 0)
+        time_layout.setSpacing(4)
+        time_layout.addWidget(self.motion_time, 1)
+        self.motion_playhead = QPushButton("Now")
+        self.motion_playhead.setToolTip("Copy the playhead time into the key time field.")
+        self.motion_playhead.setFixedWidth(44)
+        self.motion_playhead.clicked.connect(self._use_playhead)
+        time_layout.addWidget(self.motion_playhead)
+        motion_form.addRow("Key time", time_row)
+        self.motion_value = ScrubSpinBox(-4, 4, .02, 0.0)
+        motion_form.addRow("Value", self.motion_value)
+        self.motion_ease = QComboBox()
+        for label, value in EASE_LABELS:
+            self.motion_ease.addItem(label, value)
+        motion_form.addRow("Ease", self.motion_ease)
+        motion_buttons = QHBoxLayout()
+        motion_buttons.setSpacing(5)
+        self.motion_set = QPushButton("Set key")
+        self.motion_set.setToolTip("Write the time and value above as a key.")
+        self.motion_set.clicked.connect(self._apply_motion_key)
+        self.motion_remove = QPushButton("Remove")
+        self.motion_remove.clicked.connect(self._remove_motion_key)
+        self.motion_go = QPushButton("Go to")
+        self.motion_go.clicked.connect(self._go_to_key)
+        for widget in (self.motion_set, self.motion_remove, self.motion_go):
+            motion_buttons.addWidget(widget)
+        motion_form.addRow(motion_buttons)
 
         self.look_section, look_form = self._section(body, "LOOK")
         self.blend = QComboBox()
@@ -209,6 +286,7 @@ class Inspector(QFrame):
         group = kind == "group"
         self.content_section.setVisible(text)
         self.transform_section.setVisible(not group)
+        self.motion_section.setVisible(not group)
         self.look_section.setVisible(not group)
         self.clip_section.setVisible(video)
         meta = bool(self._layer and isinstance(self._layer.get("generation_metadata"), dict)
@@ -251,6 +329,7 @@ class Inspector(QFrame):
             else:
                 self.meta.setText("Not generated")
             self._show_sections(str(layer.get("kind", "image")))
+            self._refresh_motion()
         else:
             self.header.hide()
             self.body.hide()
@@ -258,6 +337,7 @@ class Inspector(QFrame):
             self.name.clear()
             self.txt.clear()
             self.meta.setText("")
+            self._refresh_motion()
         self._updating = False
 
     def values(self):
@@ -286,3 +366,131 @@ class Inspector(QFrame):
             values["trim_in"] = self.trim_in.value()
             values["trim_out"] = self.trim_out.value() if self.trim_out.value() > 0 else None
         return values
+
+    # -- keyframes ------------------------------------------------------
+
+    def set_time(self, seconds):
+        """Tell the motion editor where the playhead is, in seconds."""
+        try:
+            self._time = max(0.0, float(seconds))
+        except (TypeError, ValueError):
+            self._time = 0.0
+        self._update_motion_hint()
+
+    def _update_motion_hint(self):
+        count = sum(len(track_for(self._layer, prop)) for prop in MOTION_PROPS)
+        if self._layer is None:
+            self.motion_hint.setText("Select a layer to add keys.")
+        elif count:
+            plural = "key" if count == 1 else "keys"
+            self.motion_hint.setText(
+                f"Now {self._time:05.2f} s \u00b7 {count} {plural}. Click \u25c6 to add the "
+                "current value at the playhead. Select a key to edit its time, value or ease.")
+        else:
+            self.motion_hint.setText(
+                f"Now {self._time:05.2f} s. Click \u25c6 beside a transform to add a key.")
+
+    def _prop_track(self, prop):
+        return track_for(self._layer, prop)
+
+    def _motion_value_range(self, prop):
+        low, high = PROP_LIMITS.get(prop, (-4.0, 4.0))
+        self.motion_value.setRange(low, high)
+        self.motion_value.setDecimals(3 if high <= 1 else 2)
+        self.motion_value.setSingleStep(max(0.001, round((high - low) / 200, 4)))
+
+    def _motion_selected(self, row):
+        if self._updating:
+            return
+        track = self._prop_track(self.motion_prop.currentData())
+        if 0 <= row < len(track):
+            self._load_motion_editor(track[row])
+
+    def _load_motion_editor(self, entry):
+        was = self._updating
+        self._updating = True
+        self.motion_time.setValue(float(entry["t"]))
+        self.motion_value.setValue(float(entry["v"]))
+        index = self.motion_ease.findData(entry.get("ease") or DEFAULT_EASE)
+        self.motion_ease.setCurrentIndex(max(0, index))
+        self._updating = was
+
+    def refresh_motion(self):
+        """Rebuild the key list after the project changed."""
+        self._refresh_motion()
+
+    def _refresh_motion(self):
+        was = self._updating
+        self._updating = True
+        prop = self.motion_prop.currentData() or "x"
+        self._motion_value_range(prop)
+        track = self._prop_track(prop)
+        selected = self.motion_list.currentRow()
+        self.motion_list.clear()
+        label = SHORT_LABELS.get(prop, prop)
+        for entry in track:
+            item_text = (f"{entry['t']:5.2f}s  {label} {entry['v']:.2f}  "
+                         f"{EASE_SHORT.get(entry.get('ease'), 'In/out')}")
+            self.motion_list.addItem(item_text)
+            self.motion_list.item(self.motion_list.count() - 1).setToolTip(
+                f"{entry['t']:.2f} s \u00b7 {PROP_LABELS.get(prop, prop)} "
+                f"{entry['v']:.3f} \u00b7 {EASE_TEXT.get(entry.get('ease'), 'Ease in/out')}")
+        has_keys = bool(track)
+        self.motion_list.setEnabled(has_keys)
+        self.motion_set.setEnabled(self._layer is not None)
+        self.motion_remove.setEnabled(has_keys)
+        self.motion_go.setEnabled(has_keys)
+        if has_keys:
+            row = selected if 0 <= selected < len(track) else 0
+            self.motion_list.setCurrentRow(row)
+            self._load_motion_editor(track[row])
+        else:
+            self.motion_list.setCurrentRow(-1)
+        self._update_motion_hint()
+        self._updating = was
+
+    def _add_key(self, prop):
+        if self._layer is None:
+            return
+        moment = round(self._time, 3)
+        value = round(clamp_value(prop, self.spins[prop].value()), 6)
+        track = self._prop_track(prop)
+        ease = next((entry["ease"] for entry in track
+                     if abs(entry["t"] - moment) < 0.0005), DEFAULT_EASE)
+        kept = [entry for entry in track if abs(entry["t"] - moment) >= 0.0005]
+        kept.append({"t": moment, "v": value, "ease": ease})
+        kept.sort(key=lambda entry: entry["t"])
+        index = self.motion_prop.findData(prop)
+        if index >= 0 and index != self.motion_prop.currentIndex():
+            self.motion_prop.setCurrentIndex(index)
+        self.keyframesChanged.emit(prop, kept)
+
+    def _use_playhead(self):
+        self.motion_time.setValue(round(self._time, 3))
+
+    def _apply_motion_key(self):
+        prop = self.motion_prop.currentData()
+        if self._layer is None or prop not in PROP_LIMITS:
+            return
+        moment = round(float(self.motion_time.value()), 3)
+        value = round(clamp_value(prop, self.motion_value.value()), 6)
+        ease = self.motion_ease.currentData() or DEFAULT_EASE
+        kept = [entry for entry in self._prop_track(prop)
+                if abs(entry["t"] - moment) >= 0.0005]
+        kept.append({"t": moment, "v": value, "ease": ease})
+        kept.sort(key=lambda entry: entry["t"])
+        self.keyframesChanged.emit(prop, kept)
+
+    def _remove_motion_key(self):
+        prop = self.motion_prop.currentData()
+        track = self._prop_track(prop)
+        row = self.motion_list.currentRow()
+        if not 0 <= row < len(track):
+            return
+        self.keyframesChanged.emit(prop, track[:row] + track[row + 1:])
+
+    def _go_to_key(self):
+        track = self._prop_track(self.motion_prop.currentData())
+        row = self.motion_list.currentRow()
+        if 0 <= row < len(track):
+            self.seekRequested.emit(float(track[row]["t"]))

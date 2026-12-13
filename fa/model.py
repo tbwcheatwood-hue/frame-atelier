@@ -19,6 +19,9 @@ import zipfile
 
 from fa.contracts import (
     BLEND_MODES,
+    KEYFRAME_EASES,
+    KEYFRAME_LIMIT,
+    KEYFRAME_PROPS,
     LOOP_MODES,
     normalize_project,
 )
@@ -100,6 +103,63 @@ def _validate_generation_metadata(layer, location):
                 _fail(location + f"generation_metadata.{field}", "expected a finite number")
 
 
+def _validate_audio(project):
+    """Validate the optional audio track; a missing file is not an error."""
+    audio = project.get("audio")
+    if audio is None:
+        return
+    if not isinstance(audio, dict):
+        _fail("audio", "expected an object or null")
+    path = _has_string(audio, "path", "audio.")
+    if "\x00" in path:
+        _fail("audio.path", "must not contain a null character")
+    offset = _optional_number(audio, "offset", "audio.")
+    if offset is not None and abs(offset) > 36_000:
+        _fail("audio.offset", "must be within 36000 seconds")
+    volume = _optional_number(audio, "volume", "audio.")
+    if volume is not None and not 0 <= volume <= 2:
+        _fail("audio.volume", "must be within 0 to 2")
+    _optional_bool(audio, "muted", "audio.")
+
+
+def _validate_keyframes(layer, location):
+    """Validate eased motion keys: known props, finite times and valid eases."""
+    tracks = layer.get("keyframes")
+    if tracks is None:
+        return
+    if not isinstance(tracks, dict):
+        _fail(location + "keyframes", "expected an object")
+    for prop, entries in tracks.items():
+        where = f"{location}keyframes.{prop}"
+        if prop not in KEYFRAME_PROPS:
+            _fail(where, f"expected one of {', '.join(KEYFRAME_PROPS)}")
+        if not isinstance(entries, list):
+            _fail(where, "expected a list of keys")
+        if not entries:
+            _fail(where, "a track needs at least one key")
+        if len(entries) > KEYFRAME_LIMIT:
+            _fail(where, f"expected at most {KEYFRAME_LIMIT} keys")
+        previous = None
+        for index, entry in enumerate(entries):
+            key_loc = f"{where}[{index}]"
+            if not isinstance(entry, dict):
+                _fail(key_loc, "expected an object")
+            time_value = _number(entry, "t", key_loc)
+            if not 0 <= time_value <= 600:
+                _fail(key_loc + ".t", "must be between 0 and 600 seconds")
+            if previous is not None and time_value <= previous:
+                _fail(key_loc + ".t", "key times must increase")
+            previous = time_value
+            value = _number(entry, "v", key_loc)
+            if prop == "opacity" and not 0 <= value <= 1:
+                _fail(key_loc + ".v", "must be within 0 to 1")
+            if prop == "scale" and not 0 < value <= 10:
+                _fail(key_loc + ".v", "must be greater than 0 and at most 10")
+            ease = entry.get("ease")
+            if ease is not None and ease not in KEYFRAME_EASES:
+                _fail(key_loc + ".ease", f"expected one of {', '.join(KEYFRAME_EASES)}")
+
+
 def _validate_video(layer, location):
     path = _has_string(layer, "path", location)
     if "\x00" in path:
@@ -161,6 +221,7 @@ def validate_project(project):
     if type(fps) is not int or not 1 <= fps <= 120:
         _fail("fps", "expected an integer from 1 to 120")
     _number(project, "camera", "")
+    _validate_audio(project)
     layers = project.get("layers")
     if not isinstance(layers, list) or len(layers) > MAX_LAYERS:
         _fail("layers", f"expected a list of at most {MAX_LAYERS} layers")
@@ -206,6 +267,7 @@ def validate_project(project):
         if blend is not None and blend not in BLEND_MODES:
             _fail(loc + "blend_mode", f"expected one of {', '.join(BLEND_MODES)}")
         _validate_effects(layer, loc)
+        _validate_keyframes(layer, loc)
         _validate_generation_metadata(layer, loc)
     _validate_parents(layers)
 
@@ -257,6 +319,9 @@ def load_project(path, *, migrate=False):
             layer["path"] = str(_abs(path.parent / layer["path"]))
             if layer.get("mask_path"):
                 layer["mask_path"] = str(_abs(path.parent / layer["mask_path"]))
+    audio = project.get("audio")
+    if isinstance(audio, dict) and audio.get("path"):
+        audio["path"] = str(_abs(path.parent / audio["path"]))
     if migrate:
         project = normalize_project(project)
     return project
@@ -289,6 +354,14 @@ def save_project(project, path):
                         if mask_source.is_relative_to(path.parent)
                         else str(mask_source)
                     )
+        audio = document.get("audio")
+        if isinstance(audio, dict) and audio.get("path"):
+            audio_source = _abs(path.parent / audio["path"])
+            audio["path"] = (
+                audio_source.relative_to(path.parent).as_posix()
+                if audio_source.is_relative_to(path.parent)
+                else str(audio_source)
+            )
         raw = (json.dumps(document, ensure_ascii=False, indent=2, allow_nan=False) + "\n").encode("utf-8")
     except (TypeError, ValueError, RecursionError) as exc:
         raise ProjectError(f"could not serialize project: {exc}") from exc
@@ -499,6 +572,13 @@ def package_project(project, destination, *, as_zip=False):
                 name = _unique_name(source.name or "asset", used)
                 shutil.copy2(source, assets_dir / name)
                 layer[field] = f"assets/{name}"
+        audio = document.get("audio")
+        if isinstance(audio, dict) and audio.get("path"):
+            audio_source = _resolve_source(audio["path"], Path.cwd())
+            if audio_source.is_file():
+                name = _unique_name(audio_source.name or "audio", used)
+                shutil.copy2(audio_source, assets_dir / name)
+                audio["path"] = f"assets/{name}"
         title = "".join(ch for ch in str(project.get("title", "project")) if ch.isalnum() or ch in "-_ ").strip()
         document_path = staging / f"{title or 'project'}.frame.json"
         save_project(document, document_path)

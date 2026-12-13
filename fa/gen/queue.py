@@ -33,7 +33,8 @@ class GenerationQueue:
     """
 
     def __init__(self, backend_factory: Callable[[GenSettings], GenerationBackend] | None = None,
-                 output_dir=None, max_workers: int = 1, on_change: Callable[[GenJob], None] | None = None):
+                 output_dir=None, max_workers: int = 1, on_change: Callable[[GenJob], None] | None = None,
+                 history_store=None):
         self.output_dir = Path(output_dir) if output_dir is not None else Path.cwd() / "generated"
         self.output_dir.mkdir(parents=True, exist_ok=True)
         self.max_workers = max(1, int(max_workers))
@@ -43,6 +44,8 @@ class GenerationQueue:
         self._condition = threading.Condition(self._lock)
         self._jobs: dict[str, GenJob] = {}
         self._cancel: dict[str, threading.Event] = {}
+        self._history_store = history_store
+        self._recorded: set[str] = set()
         self._queue: list[str] = []
         self._closed = False
         self._workers = [threading.Thread(target=self._worker, name=f"fa-gen-{i}", daemon=True)
@@ -130,6 +133,30 @@ class GenerationQueue:
         except (BackendError, OSError, RuntimeError) as exc:
             log.debug("VRAM cleanup failed: %s", exc)
         _empty_cuda_cache()
+
+    # -- persisted history ---------------------------------------------
+    @property
+    def history_store(self):
+        return self._history_store
+
+    def attach_history(self, store):
+        """Use ``store`` for job records and return the prior records."""
+        with self._lock:
+            self._history_store = store
+        return store.records() if store is not None else []
+
+    def _record_job(self, job: GenJob) -> None:
+        store = self._history_store
+        if store is None:
+            return
+        with self._lock:
+            if job.id in self._recorded:
+                return
+            self._recorded.add(job.id)
+        try:
+            store.add_job(job)
+        except (OSError, TypeError, ValueError) as exc:
+            log.warning("Could not save generation history: %s", exc)
 
     def close(self, timeout: float = 5.0) -> None:
         with self._condition:
@@ -225,6 +252,8 @@ class GenerationQueue:
                 with self._lock:
                     self._cancel.pop(job.id, None)
                     self._condition.notify_all()
+                if job.status in ("done", "failed"):
+                    self._record_job(job)
                 self._notify(job)
 
     def _progress(self, job: GenJob, info: dict[str, Any]) -> None:

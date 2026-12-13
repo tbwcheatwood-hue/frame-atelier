@@ -11,13 +11,14 @@ import tempfile
 import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from PIL import Image, ImageChops, ImageDraw, ImageOps
 from PySide6.QtCore import (QBuffer, QByteArray, QEvent, QIODevice, QObject, QStandardPaths,
                             Qt, QThread, QTimer, Signal)
 from PySide6.QtGui import QAction, QFont, QIcon, QImage, QPixmap
-from PySide6.QtWidgets import (QAbstractSpinBox, QApplication, QComboBox, QDialog,
+from PySide6.QtWidgets import (QAbstractSpinBox, QApplication, QCheckBox, QComboBox, QDialog,
                                QDialogButtonBox, QDoubleSpinBox, QFileDialog, QFrame,
                                QHBoxLayout, QInputDialog, QLabel, QLineEdit, QMainWindow,
                                QMessageBox, QPlainTextEdit, QProgressDialog, QPushButton,
@@ -25,17 +26,24 @@ from PySide6.QtWidgets import (QAbstractSpinBox, QApplication, QComboBox, QDialo
                                QStyle, QTextEdit, QToolButton, QVBoxLayout, QWidget)
 
 from fa import __version__
+from fa.anim import set_track
+from fa.audio import audio_missing, probe_audio, waveform_peaks
 from fa.config import AppConfig
 from fa.contracts import aspect_size, normalize_layer, SCHEMA_VERSION
+from fa.credits import collect_credits, write_credits
 from fa.demo import ASSETS, make_demo
 from fa.gen import GenerationQueue
 from fa.model import (ProjectError, effective_locked, load_project, migrate_project,
                       missing_assets, package_project, relink_asset, save_project)
-from fa.render import ExportCancelled, RenderQueue, Renderer, export_still, export_video, export_mp4
+from fa.render import (ExportCancelled, RenderQueue, Renderer, export_range, export_still,
+                       export_video, export_mp4)
 from fa.repos import RepoManager
 from fa.state.session import StudioSession
+from fa.state.versions import VersionStore
 from fa.ui import (CanvasView, GenPanel, Inspector, LayersPanel, LLMPanel, MaskPad,
                    RepoPanel, SettingsDialog, Timeline, Toolbar)
+from fa.ui.export_dialog import ExportDialog
+from fa.ui.versions_dialog import VersionsDialog
 
 STYLE = """
 QWidget {background:#0f171c; color:#e7e4d8; font-family:'DejaVu Sans'; font-size:12px}
@@ -119,24 +127,37 @@ class PreviewBridge(QObject):
     ready = Signal(object, object)
 
 
+class AudioPeaksBridge(QObject):
+    """Carry waveform peaks from the decoder thread to the timeline."""
+    ready = Signal(int, object, object, str)
+
+
+def _audio_peaks_job(path):
+    """Decode peaks and the track duration in one worker call."""
+    return waveform_peaks(path, 600), probe_audio(path) or 0.0
+
+
 class ExportJob(QObject):
     progress = Signal(int)
     finished = Signal(str)
     failed = Signal(str)
 
-    def __init__(self, project, path, size, backend):
+    def __init__(self, project, path, size, backend, start=0.0, end=None):
         super().__init__()
         self.project = project
         self.path = path
         self.size = size
         self.backend = backend
+        self.start = start
+        self.end = end
         self.cancel = __import__("threading").Event()
 
     def run(self):
         try:
             export_video(self.project, self.path, *self.size,
                          progress=lambda value: self.progress.emit(int(value * 100)),
-                         cancel=self.cancel, backend=self.backend)
+                         cancel=self.cancel, backend=self.backend,
+                         start=self.start, end=self.end)
         except ExportCancelled:
             self.failed.emit("Export canceled.")
         except Exception as exc:  # reported to the UI thread
@@ -206,6 +227,15 @@ class Studio(QMainWindow):
         self.preview_queue = None
         self.preview_bridge = PreviewBridge()
         self.preview_bridge.ready.connect(self._preview_ready)
+        self.audio_bridge = AudioPeaksBridge()
+        self.audio_bridge.ready.connect(self._audio_ready)
+        self._audio_executor = ThreadPoolExecutor(max_workers=1,
+                                                  thread_name_prefix="fa-audio")
+        self._audio_token = 0
+        self._audio_closed = False
+        self._audio_cache_key = None
+        self._audio_peaks = []
+        self._audio_seconds = 0.0
         self._prop_timer = QTimer(self)
         self._prop_timer.setSingleShot(True)
         self._prop_timer.setInterval(450)
@@ -275,6 +305,43 @@ class Studio(QMainWindow):
         self.viewport.zoomChanged.connect(
             lambda value: self.toolbar.set_zoom_text(f"{value:.0f}%"))
         cv.addWidget(self.viewport, 1)
+        self.audio_strip = QWidget()
+        audio_row = QHBoxLayout(self.audio_strip)
+        audio_row.setContentsMargins(0, 0, 0, 0)
+        audio_row.setSpacing(6)
+        self.audio_name = label("No audio track", "scene")
+        self.audio_name.setMinimumWidth(60)
+        self.audio_name.setSizePolicy(QSizePolicy.Policy.Ignored,
+                                      QSizePolicy.Policy.Preferred)
+        self.audio_name.setToolTip("File → Import audio… adds a track to this shot.")
+        audio_row.addWidget(self.audio_name, 1)
+        audio_row.addWidget(QLabel("Offset"))
+        self.audio_offset = QDoubleSpinBox()
+        self.audio_offset.setRange(-60, 60)
+        self.audio_offset.setDecimals(2)
+        self.audio_offset.setSingleStep(.1)
+        self.audio_offset.setSuffix(" s")
+        self.audio_offset.setFixedWidth(78)
+        self.audio_offset.setKeyboardTracking(False)
+        self.audio_offset.setToolTip("Positive values delay the track; negative trim its head.")
+        self.audio_offset.valueChanged.connect(
+            lambda value: self.change_audio("offset", value))
+        audio_row.addWidget(self.audio_offset)
+        audio_row.addWidget(QLabel("Volume"))
+        self.audio_volume = QDoubleSpinBox()
+        self.audio_volume.setRange(0, 2)
+        self.audio_volume.setDecimals(2)
+        self.audio_volume.setSingleStep(.05)
+        self.audio_volume.setFixedWidth(64)
+        self.audio_volume.setKeyboardTracking(False)
+        self.audio_volume.valueChanged.connect(
+            lambda value: self.change_audio("volume", value))
+        audio_row.addWidget(self.audio_volume)
+        self.audio_mute = QCheckBox("Mute")
+        self.audio_mute.toggled.connect(
+            lambda value: self.change_audio("muted", bool(value)))
+        audio_row.addWidget(self.audio_mute)
+        cv.addWidget(self.audio_strip)
         # Two slim rows keep the transport controls from setting a wide
         # minimum width, so the 960 px window can still show the drawer.
         control = QHBoxLayout()
@@ -434,6 +501,8 @@ class Studio(QMainWindow):
         self.inspector.changed.connect(self.apply_props)
         self.inspector.lockToggled.connect(self.set_lock)
         self.inspector.soloToggled.connect(self.set_solo)
+        self.inspector.keyframesChanged.connect(self.apply_keyframes)
+        self.inspector.seekRequested.connect(self.seek_seconds)
         self.inspector.copyRequested.connect(self.llm_panel.generate_copy)
 
         self.gen_panel.enhanceRequested.connect(self._enhance_generation_prompt)
@@ -502,22 +571,37 @@ class Studio(QMainWindow):
             return item
 
         file_menu = self.menuBar().addMenu("&File")
+        self._audio_import_action = None
+        self._audio_remove_action = None
         for name, key, handler in (
                 ("New shot", "Ctrl+N", self.new),
                 ("Open project", "Ctrl+O", self.open),
                 ("Save", "Ctrl+S", self.save),
                 ("Save as", "Ctrl+Alt+S", self.save_as),
+                ("Versions…", None, self.versions),
                 ("Open Stormglass Station", "Ctrl+D", self.reset_demo),
                 ("Import media", "Ctrl+I", self.import_image),
+                ("Import audio…", "Ctrl+Shift+I", self.import_audio),
+                ("Remove audio", None, self.remove_audio),
                 ("Add title", "Ctrl+T", self.add_title),
                 ("Mask polygon", "Ctrl+M", self.cutout),
                 ("Recover autosave", None, self.recover_autosave),
                 ("Relink selected asset", "Ctrl+L", self.relink),
                 ("Package Project", "Ctrl+P", self.package),
+                ("Export credits…", None, self.export_credits),
                 ("Export video", "Ctrl+E", self.export),
                 ("Save still", "Ctrl+Shift+S", self.snapshot),
                 ("Settings…", "Ctrl+,", self.open_settings)):
-            action(file_menu, name, key, handler)
+            item = action(file_menu, name, key, handler)
+            if name.startswith("Import audio"):
+                self._audio_import_action = item
+            elif name.startswith("Remove audio"):
+                self._audio_remove_action = item
+        audio_ready = bool(shutil.which("ffmpeg") and shutil.which("ffprobe"))
+        if not audio_ready:
+            self._audio_import_action.setEnabled(False)
+            self._audio_import_action.setToolTip(
+                "FFmpeg and ffprobe are needed to import audio.")
         edit_menu = self.menuBar().addMenu("&Edit")
         for name, key, handler in (("Undo", "Ctrl+Z", self.undo),
                                    ("Redo", "Ctrl+Shift+Z", self.redo),
@@ -611,6 +695,9 @@ class Studio(QMainWindow):
         if missing_assets(self.project):
             self.statusBar().showMessage(
                 "Some assets are missing. Select a layer and use File → Relink asset.", 9000)
+        elif audio_missing(self.project):
+            self.statusBar().showMessage(
+                "The audio track file is missing; exports will be silent.", 9000)
 
     def refresh(self):
         self._commit_pending()
@@ -625,6 +712,7 @@ class Studio(QMainWindow):
         self.scrub.setMaximum(max(0, round(min(600, self.project["duration"]) * self.project["fps"]) - 1))
         self.timeline.count = self.scrub.maximum() + 1
         self.updating = False
+        self.refresh_audio()
         self.update_name()
         self.inspect()
         self.render()
@@ -640,6 +728,7 @@ class Studio(QMainWindow):
             self._commit_pending()
         layer = self.active()
         self.inspector.set_layer(layer)
+        self.inspector.set_time(self.scrub.value() / self.project["fps"])
         self.viewport.set_project(self.project, self.active_layer)
         if layer is not None and layer.get("locked"):
             self.statusBar().showMessage("Layer is locked; unlock it to edit.", 4000)
@@ -674,6 +763,42 @@ class Studio(QMainWindow):
         self._prop_timer.stop()
         self._commit_pending()
         self.render()
+
+    def apply_keyframes(self, prop, track):
+        """Replace one property's keys as a single undoable edit."""
+        layer = self.active()
+        if layer is None:
+            return
+        if not self._editable(layer):
+            self.statusBar().showMessage("Layer is locked; unlock it to edit.", 4000)
+            self.inspector.refresh_motion()
+            return
+        try:
+            tracks = set_track(layer, prop, track)
+        except (TypeError, ValueError) as exc:
+            self.statusBar().showMessage(f"Keyframe: {exc}", 5000)
+            self.inspector.refresh_motion()
+            return
+        current = layer.get("keyframes") or {}
+        if current == tracks:
+            self.inspector.refresh_motion()
+            return
+        self.remember("Edit motion")
+        if tracks:
+            layer["keyframes"] = tracks
+        else:
+            layer.pop("keyframes", None)
+        self._commit_pending()
+        self.mark_dirty()
+        self.inspector.refresh_motion()
+        self.render()
+
+    def seek_seconds(self, seconds):
+        try:
+            frame = round(float(seconds) * self.project["fps"])
+        except (TypeError, ValueError):
+            return
+        self.scrub.setValue(max(0, min(self.scrub.maximum(), frame)))
 
     def toggle_visibility(self, layer_id, visible):
         layer = next((item for item in self.project["layers"] if item["id"] == layer_id), None)
@@ -853,6 +978,18 @@ class Studio(QMainWindow):
         self.path = old
         return False
 
+    def versions(self):
+        dialog = VersionsDialog(VersionStore(), self.project, self.path, self)
+        if (dialog.exec() != QDialog.DialogCode.Accepted
+                or dialog.restored is None):
+            return
+        # Keep the current project file, but the restored snapshot is not what
+        # that file holds on disk, so the document stays unsaved until a save.
+        self.load(dialog.restored, self.path)
+        self.dirty = True
+        self.update_name()
+        self.statusBar().showMessage("Project version restored", 6000)
+
     def err(self, error):
         QMessageBox.warning(self, "Frame Atelier", str(error))
 
@@ -871,6 +1008,31 @@ class Studio(QMainWindow):
             self.statusBar().showMessage(f"Packaged {Path(target).name}", 6000)
         except (OSError, ProjectError) as exc:
             self.err(exc)
+
+    def export_credits(self):
+        """Write a Markdown or CSV credit sheet for the imported assets."""
+        count = len(collect_credits(self.project))
+        if not count:
+            QMessageBox.information(
+                self, "Credits",
+                "This project has no imported assets with source credits.")
+            return
+        stem = (Path(self.path).name.replace(".frame.json", "").replace(".json", "")
+                if self.path else "Stormglass")
+        filename, _ = QFileDialog.getSaveFileName(
+            self, "Export credits", f"{stem}-credits.md",
+            "Markdown (*.md);;CSV (*.csv)")
+        if not filename:
+            return
+        if Path(filename).suffix.lower() not in (".md", ".csv"):
+            filename += ".md"
+        try:
+            target = write_credits(self.project, filename)
+        except (OSError, ValueError) as exc:
+            self.err(exc)
+            return
+        self.statusBar().showMessage(
+            f"Exported credits for {count} asset(s) to {Path(target).name}", 7000)
 
     # -- layer operations ----------------------------------------------
 
@@ -913,6 +1075,139 @@ class Studio(QMainWindow):
                     self.add_layer("image", Path(path).stem[:100], path=str(Path(path).resolve()))
             except (OSError, ValueError, Image.DecompressionBombError) as exc:
                 self.err(exc)
+
+    # -- audio track ---------------------------------------------------
+
+    def import_audio(self):
+        if not (shutil.which("ffmpeg") and shutil.which("ffprobe")):
+            self.statusBar().showMessage(
+                "FFmpeg and ffprobe are needed to import audio.", 6000)
+            return
+        filename, _ = QFileDialog.getOpenFileName(
+            self, "Import audio track", "",
+            "Audio (*.wav *.mp3 *.m4a *.aac *.ogg *.opus *.flac *.webm *.mp4)")
+        if not filename:
+            return
+        duration = probe_audio(filename)
+        if duration is None:
+            self.err(f"Could not read audio: {Path(filename).name}")
+            return
+        self.remember("Import audio")
+        self.project["audio"] = {
+            "path": str(Path(filename).resolve()),
+            "offset": 0.0,
+            "volume": 1.0,
+            "muted": False,
+        }
+        self._commit_pending()
+        self.mark_dirty()
+        self.refresh_audio()
+        self.statusBar().showMessage(
+            f"Audio: {Path(filename).name} · {duration:.1f} s", 7000)
+
+    def remove_audio(self):
+        audio = self.project.get("audio")
+        if not isinstance(audio, dict):
+            self.statusBar().showMessage("This shot has no audio track.", 4000)
+            return
+        self.remember("Remove audio")
+        self.project.pop("audio", None)
+        self._commit_pending()
+        self.mark_dirty()
+        self.refresh_audio()
+        self.statusBar().showMessage("Audio track removed.", 5000)
+
+    def change_audio(self, field, value):
+        audio = self.project.get("audio")
+        if self.updating or not isinstance(audio, dict):
+            return
+        if audio.get(field) == value:
+            return
+        self._begin_prop_edit("Audio track")
+        audio[field] = value
+        self.mark_dirty()
+        self._prop_timer.start()
+        self.refresh_audio()
+
+    def refresh_audio(self):
+        audio = self.project.get("audio")
+        audio = audio if isinstance(audio, dict) else None
+        was = self.updating
+        self.updating = True
+        self.audio_offset.setValue(float(audio.get("offset", 0.0)) if audio else 0.0)
+        self.audio_volume.setValue(float(audio.get("volume", 1.0)) if audio else 1.0)
+        self.audio_mute.setChecked(bool(audio.get("muted")) if audio else False)
+        self.updating = was
+        self.audio_strip.setEnabled(audio is not None)
+        if self._audio_remove_action is not None:
+            self._audio_remove_action.setEnabled(audio is not None)
+        if audio is None:
+            self.audio_name.setText("No audio track")
+            self.audio_name.setToolTip("File → Import audio…")
+        else:
+            source = Path(str(audio.get("path", "")))
+            name = source.name or "Audio"
+            self.audio_name.setText(
+                name + (" (missing)" if not source.is_file() else ""))
+            self.audio_name.setToolTip(str(source))
+        self._load_audio_peaks(audio)
+
+    def _load_audio_peaks(self, audio):
+        path = audio.get("path") if audio else None
+        try:
+            stat = Path(path).stat() if path else None
+        except OSError:
+            stat = None
+        if stat is None:
+            self._audio_cache_key = None
+            self._audio_token += 1
+            self._audio_peaks = []
+            self._audio_seconds = 0.0
+            self._apply_audio_visual(self._audio_peaks, self._audio_seconds, audio)
+            return
+        key = (str(path), stat.st_mtime_ns, stat.st_size)
+        if key == self._audio_cache_key:
+            self._apply_audio_visual(self._audio_peaks, self._audio_seconds, audio)
+            return
+        self._audio_cache_key = key
+        self._audio_token += 1
+        token = self._audio_token
+        try:
+            future = self._audio_executor.submit(_audio_peaks_job, str(path))
+        except RuntimeError:
+            self._apply_audio_visual([], 0.0, audio)
+            return
+        future.add_done_callback(
+            lambda done, tok=token: self._audio_done(tok, done))
+
+    def _audio_done(self, token, future):
+        if self._audio_closed:
+            return
+        error = ""
+        try:
+            peaks, seconds = future.result()
+        except Exception as exc:  # reported on the UI thread
+            peaks, seconds = [], 0.0
+            error = str(exc) or type(exc).__name__
+        self.audio_bridge.ready.emit(token, list(peaks or []),
+                                     float(seconds or 0.0), error)
+
+    def _audio_ready(self, token, peaks, seconds, error):
+        if token != self._audio_token:
+            return
+        if error:
+            self.statusBar().showMessage(f"Audio waveform unavailable: {error}", 6000)
+        self._audio_peaks = list(peaks or [])
+        self._audio_seconds = float(seconds or 0.0)
+        self._apply_audio_visual(self._audio_peaks, self._audio_seconds,
+                                 self.project.get("audio"))
+
+    def _apply_audio_visual(self, peaks, seconds, audio):
+        self.timeline.audio_peaks = list(peaks)
+        self.timeline.audio_seconds = float(seconds)
+        self.timeline.audio_offset = float((audio or {}).get("offset", 0.0))
+        self.timeline.audio_muted = bool((audio or {}).get("muted"))
+        self.timeline.update()
 
     def _probe_fps(self, path):
         probe = shutil.which("ffprobe")
@@ -1194,7 +1489,9 @@ class Studio(QMainWindow):
     def render(self):
         self._render_scheduled = False
         frame = self.scrub.value()
-        self.tc.setText(f"{frame / self.project['fps']:05.2f} s")
+        seconds = frame / self.project["fps"]
+        self.inspector.set_time(seconds)
+        self.tc.setText(f"{seconds:05.2f} s")
         self.timeline.frame = frame
         self.timeline.count = self.scrub.maximum() + 1
         self.timeline.fps = self.project["fps"]
@@ -1203,7 +1500,7 @@ class Studio(QMainWindow):
         self.timeline.update()
         try:
             size = self._preview_size()
-            image = self.renderer.render(self.project, frame / self.project["fps"], *size).convert("RGB")
+            image = self.renderer.render(self.project, seconds, *size).convert("RGB")
             bits = image.tobytes()
             qimage = QImage(bits, image.width, image.height, image.width * 3,
                             QImage.Format.Format_RGB888).copy()
@@ -1558,12 +1855,11 @@ class Studio(QMainWindow):
         if self.thread:
             return
         self.pause()
-        choice, ok = QInputDialog.getItem(
-            self, "Render video", "Delivery format",
-            ["MP4 · H.264", "WebM · VP9", "GIF"], 0, False)
-        if not ok:
+        dialog = ExportDialog(self.project["duration"], self.config, self)
+        if not dialog.exec():
             return
-        extension = ".webm" if "WebM" in choice else ".gif" if "GIF" in choice else ".mp4"
+        selection = dialog.selection()
+        extension = dialog.extension()
         filename, _ = QFileDialog.getSaveFileName(
             self, "Export shot", "Stormglass" + extension,
             "MP4 (*.mp4);;WebM (*.webm);;GIF (*.gif)")
@@ -1571,19 +1867,27 @@ class Studio(QMainWindow):
             return
         if not filename.lower().endswith(extension):
             filename += extension
-        self.start_export(filename, self._video_size())
+        self.start_export(filename, self._video_size(),
+                          start=selection["start"], end=selection["end"])
 
-    def start_export(self, filename, size):
+    def start_export(self, filename, size, start=None, end=None):
         if self.thread is not None:
             self.statusBar().showMessage("An export is already running.", 4000)
             return
-        self.progress = QProgressDialog("Rendering from original layers…", "Cancel", 0, 100, self)
+        try:
+            first, last = export_range(self.project, start, end)
+        except ValueError as exc:
+            QMessageBox.warning(self, "Export range", str(exc))
+            return
+        self.progress = QProgressDialog(
+            f"Rendering {first:.2f}–{last:.2f} s…", "Cancel", 0, 100, self)
         self.progress.setWindowTitle("Frame Atelier export")
         self.progress.setWindowModality(Qt.WindowModality.WindowModal)
         self.progress.setAutoClose(False)
         self.progress.setValue(0)
         self.thread = QThread(self)
-        self.job = ExportJob(copy.deepcopy(self.project), filename, size, self.backend)
+        self.job = ExportJob(copy.deepcopy(self.project), filename, size, self.backend,
+                             start=first, end=last)
         self.job.moveToThread(self.thread)
         self.thread.started.connect(self.job.run)
         self.job.progress.connect(self.progress.setValue)
@@ -1720,6 +2024,10 @@ class Studio(QMainWindow):
         self._shutdown_step("AI text panel", self.llm_panel.shutdown)
         self._shutdown_step("asset hub panel", self.repo_panel.shutdown)
         self._shutdown_step("repo manager", self.repo_manager.close)
+        self._audio_closed = True
+        self._shutdown_step(
+            "audio peaks",
+            lambda: self._audio_executor.shutdown(wait=False, cancel_futures=True))
         self._shutdown_step("generation queue", lambda: self.gen_queue.close(1.0))
         self._shutdown_step("settings save", self.config.save)
         if self._app_filter is not None:

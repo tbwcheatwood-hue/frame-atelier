@@ -65,6 +65,10 @@ class GenerationBackend:
         """Return model names the backend offers, or an empty list."""
         return []
 
+    def list_loras(self, settings: GenSettings | None = None) -> list[str]:
+        """Return LoRA names the backend offers, or an empty list."""
+        return []
+
     def _cancelled(self, cancel: Any) -> bool:
         if cancel is None:
             return False

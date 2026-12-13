@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import tempfile
 from pathlib import Path
@@ -88,6 +89,65 @@ class AppConfig:
             else:
                 repos[key] = str(value or "")
         self.data["repos"] = repos
+
+    # -- recent imports -------------------------------------------------
+    def recent_assets(self) -> list[dict]:
+        """Return the saved Asset Hub shelf, dropping malformed entries."""
+        from fa.repos.recent import normalize_records
+
+        return normalize_records(self.data.get("recent_assets"))
+
+    def set_recent_assets(self, records) -> None:
+        from fa.repos.recent import normalize_records
+
+        self.data["recent_assets"] = normalize_records(records)
+
+    # -- export range presets -------------------------------------------
+    def export_ranges(self) -> list[dict]:
+        """Return saved in/out presets, dropping malformed entries."""
+        raw = self.data.get("export_ranges")
+        out = []
+        if not isinstance(raw, list):
+            return out
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            name = str(item.get("name") or "").strip()[:40]
+            try:
+                start = float(item.get("start"))
+                end = float(item.get("end"))
+            except (TypeError, ValueError, OverflowError):
+                continue
+            if not name or not math.isfinite(start) or not math.isfinite(end):
+                continue
+            if not 0 <= start < end <= 600:
+                continue
+            fmt = str(item.get("format") or "mp4").lower()
+            if fmt not in ("mp4", "webm", "gif"):
+                fmt = "mp4"
+            out.append({"name": name, "start": start, "end": end, "format": fmt})
+        return out[:50]
+
+    def set_export_ranges(self, ranges) -> None:
+        cleaned = []
+        for item in ranges if isinstance(ranges, (list, tuple)) else ():
+            if not isinstance(item, dict):
+                continue
+            try:
+                start = float(item.get("start"))
+                end = float(item.get("end"))
+            except (TypeError, ValueError, OverflowError):
+                continue
+            name = str(item.get("name") or "").strip()[:40]
+            fmt = str(item.get("format") or "mp4").lower()
+            if fmt not in ("mp4", "webm", "gif"):
+                fmt = "mp4"
+            if not name:
+                continue
+            if not (math.isfinite(start) and math.isfinite(end)) or not 0 <= start < end <= 600:
+                continue
+            cleaned.append({"name": name, "start": start, "end": end, "format": fmt})
+        self.data["export_ranges"] = cleaned[:50]
 
     # -- LM Studio ------------------------------------------------------
     def llm_config(self) -> LLMConfig:

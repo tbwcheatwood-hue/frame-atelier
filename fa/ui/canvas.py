@@ -17,11 +17,15 @@ class Timeline(QWidget):
 
     def __init__(self):
         super().__init__()
-        self.setMinimumHeight(102)
+        self.setMinimumHeight(128)
         self.count = 300
         self.frame = 0
         self.rows = []
         self.fps = 30
+        self.audio_peaks = []
+        self.audio_seconds = 0.0
+        self.audio_offset = 0.0
+        self.audio_muted = False
         self.setAccessibleName("Frame timeline")
 
     def _geometry(self):
@@ -60,12 +64,45 @@ class Timeline(QWidget):
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(QColor(color))
             painter.drawRoundedRect(left, y, span, 16, 3, 3)
+        self._paint_audio(painter, left, span)
         x = round(left + span * self.frame / max(1, self.count - 1))
         painter.setPen(QPen(QColor("#ffcf76"), 2))
         painter.drawLine(x, 19, x, self.height() - 3)
         painter.setBrush(QColor("#ffcf76"))
         painter.drawPolygon(QPolygon([QPoint(x - 5, 19), QPoint(x + 5, 19), QPoint(x, 25)]))
         painter.end()
+
+
+    def _paint_audio(self, painter, left, span):
+        """Draw quiet waveform bars over the clip's span in the timeline."""
+        if not self.audio_peaks:
+            return
+        project_seconds = max(0.001, self.count / max(1, self.fps))
+        first = max(0.0, self.audio_offset)
+        last = min(project_seconds, self.audio_offset + max(0.0, self.audio_seconds))
+        if last <= first:
+            return
+        strip_top = self.height() - 25
+        strip_bottom = self.height() - 6
+        x0 = left + span * first / project_seconds
+        x1 = left + span * last / project_seconds
+        middle = (strip_top + strip_bottom) / 2
+        painter.setPen(QColor("#2c3c43"))
+        painter.drawLine(int(x0), int(middle), int(x1), int(middle))
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor("#313f45" if self.audio_muted else "#50666f"))
+        bucket_seconds = self.audio_seconds / len(self.audio_peaks)
+        band = max(1.0, (x1 - x0) / len(self.audio_peaks) * .8)
+        amplitude = (strip_bottom - strip_top) / 2
+        for index, peak in enumerate(self.audio_peaks):
+            moment = self.audio_offset + (index + .5) * bucket_seconds
+            if moment < first or moment > last:
+                continue
+            x = left + span * moment / project_seconds
+            height = max(1.0, min(1.0, float(peak)) * amplitude)
+            painter.drawRect(QRectF(x, middle - height, band, height * 2))
+        painter.setPen(QColor("#8aa0a8"))
+        painter.drawText(12, strip_bottom, "AUDIO")
 
 
 class MaskPad(QWidget):

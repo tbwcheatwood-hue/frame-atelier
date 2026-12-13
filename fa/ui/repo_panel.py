@@ -8,14 +8,16 @@ from pathlib import Path
 
 from PySide6.QtCore import QObject, QSize, Qt, Signal
 from PySide6.QtGui import QIcon, QImage, QPixmap
-from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QFileDialog, QFormLayout,
-                               QFrame, QGridLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit,
-                               QListWidget, QListWidgetItem, QMenu, QPushButton, QToolButton,
-                               QVBoxLayout)
+from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QFileDialog,
+                               QFormLayout, QFrame, QGridLayout, QGroupBox, QHBoxLayout,
+                               QLabel, QLineEdit, QListWidget, QListWidgetItem, QMenu,
+                               QPushButton, QToolButton, QVBoxLayout)
 
 from fa.config import AppConfig
 from fa.contracts import REPO_LABELS, REPO_SOURCES, RemoteAsset
 from fa.repos import RepoManager
+from fa.repos.recent import (asset_from_record, key_for, merge, persist as persist_recent,
+                             record_from_asset)
 
 
 class _Bridge(QObject):
@@ -49,6 +51,7 @@ class RepoPanel(QFrame):
         self._page = 1
         self._query = ""
         self._assets: dict[str, RemoteAsset] = {}
+        self._recent: list[dict] = []
         self._result = None
         self.bridge = _Bridge(self)
         self.bridge.searchDone.connect(self._search_done)
@@ -56,6 +59,7 @@ class RepoPanel(QFrame):
         self.bridge.importDone.connect(self._import_done)
         self._build()
         self._load_settings()
+        self._load_recent()
 
     def _build(self):
         layout = QVBoxLayout(self)
@@ -159,6 +163,31 @@ class RepoPanel(QFrame):
                        self.i2v_button, self.copy_button):
             widget.setEnabled(False)
         layout.addLayout(actions)
+
+        recent_header = QHBoxLayout()
+        recent_header.setSpacing(6)
+        recent_title = QLabel("RECENT IMPORTS")
+        recent_title.setObjectName("sectiontitle")
+        recent_header.addWidget(recent_title)
+        recent_header.addStretch(1)
+        self.recent_insert = QPushButton("Insert")
+        self.recent_insert.setEnabled(False)
+        self.recent_insert.clicked.connect(self._insert_recent)
+        self.recent_clear = QPushButton("Clear")
+        self.recent_clear.setEnabled(False)
+        self.recent_clear.clicked.connect(self._clear_recent)
+        recent_header.addWidget(self.recent_insert)
+        recent_header.addWidget(self.recent_clear)
+        layout.addLayout(recent_header)
+
+        self.recent_list = QListWidget()
+        self.recent_list.setMaximumHeight(96)
+        self.recent_list.setAccessibleName("Recent Asset Hub imports")
+        self.recent_list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.recent_list.customContextMenuRequested.connect(self._recent_menu)
+        self.recent_list.itemDoubleClicked.connect(lambda _: self._insert_recent())
+        self.recent_list.itemSelectionChanged.connect(self._recent_selection_changed)
+        layout.addWidget(self.recent_list)
 
         bottom = QHBoxLayout()
         self.status = QLabel("Search every enabled repository at once.")
@@ -416,6 +445,7 @@ class RepoPanel(QFrame):
     def _insert(self):
         assets = self.selected_assets()
         if assets:
+            self._remember_recent(assets)
             self.insertRequested.emit(assets)
 
     def _replace(self):
@@ -430,11 +460,115 @@ class RepoPanel(QFrame):
 
     def _send_i2v(self):
         assets = self.selected_assets()
+        if assets:
+            self._prepare_i2v(assets[0])
+
+    def _prepare_i2v(self, asset: RemoteAsset):
+        self.status.setText(f"Preparing {asset.title or 'asset'} for I2V…")
+        self.statusMessage.emit(self.status.text())
+        self.i2vRequested.emit(asset)
+
+    # -- recent imports -------------------------------------------------
+
+    def _load_recent(self):
+        self._recent = self.config.recent_assets()
+        self._refresh_recent()
+
+    def _refresh_recent(self):
+        self.recent_list.clear()
+        for record in self._recent:
+            asset = asset_from_record(record)
+            if asset is None:
+                continue
+            label = REPO_LABELS.get(asset.source, asset.source or "Asset")
+            title = asset.title or (Path(asset.local_path).name
+                                    if asset.local_path else "Asset")
+            item = QListWidgetItem(f"{title} · {label}")
+            item.setData(Qt.ItemDataRole.UserRole, record)
+            item.setToolTip(f"{title}\n{label}\n{asset.license or 'Unknown license'}\n"
+                            f"{asset.attribution}")
+            self.recent_list.addItem(item)
+        empty = not self._recent
+        if empty:
+            hint = QListWidgetItem("Nothing imported yet.")
+            hint.setFlags(Qt.ItemFlag.NoItemFlags)
+            self.recent_list.addItem(hint)
+        self.recent_clear.setEnabled(not empty)
+        self.recent_insert.setEnabled(False)
+
+    def _recent_selection_changed(self):
+        self.recent_insert.setEnabled(bool(self._selected_recent()))
+
+    def _selected_recent(self) -> list[RemoteAsset]:
+        assets = []
+        for item in self.recent_list.selectedItems():
+            record = item.data(Qt.ItemDataRole.UserRole)
+            if not isinstance(record, dict):
+                continue
+            asset = asset_from_record(record)
+            if asset is not None:
+                assets.append(asset)
+        return assets
+
+    def _remember_recent(self, assets):
+        assets = [asset for asset in assets if asset is not None]
         if not assets:
             return
-        self.status.setText(f"Preparing {assets[0].title or 'asset'} for I2V…")
-        self.statusMessage.emit(self.status.text())
-        self.i2vRequested.emit(assets[0])
+        self._recent = merge(self._recent, assets)
+        if not persist_recent(self.config, self._recent):
+            self.status.setText("Recent imports could not be saved.")
+        self._refresh_recent()
+
+    def _insert_recent(self):
+        assets = self._selected_recent()
+        if not assets:
+            return
+        self._remember_recent(assets)
+        plural = "asset" if len(assets) == 1 else "assets"
+        self.status.setText(f"Inserting {len(assets)} recent {plural}…")
+        self.insertRequested.emit(assets)
+
+    def _clear_recent(self):
+        if not self._recent:
+            return
+        self._recent = []
+        if not persist_recent(self.config, self._recent):
+            self.status.setText("Recent imports could not be saved.")
+        self._refresh_recent()
+
+    def _forget_recent(self, asset: RemoteAsset):
+        record = record_from_asset(asset)
+        if record is None:
+            return
+        marker = key_for(record)
+        self._recent = [item for item in self._recent if key_for(item) != marker]
+        if not persist_recent(self.config, self._recent):
+            self.status.setText("Recent imports could not be saved.")
+        self._refresh_recent()
+
+    def _recent_menu(self, pos):
+        item = self.recent_list.itemAt(pos)
+        if item is None or not isinstance(item.data(Qt.ItemDataRole.UserRole), dict):
+            return
+        self.recent_list.setCurrentItem(item)
+        asset = asset_from_record(item.data(Qt.ItemDataRole.UserRole))
+        if asset is None:
+            return
+        menu = QMenu(self)
+        insert = menu.addAction("Insert as Layer")
+        i2v = menu.addAction("Send to I2V")
+        copy = menu.addAction("Copy Attribution")
+        menu.addSeparator()
+        remove = menu.addAction("Remove from Recent")
+        chosen = menu.exec(self.recent_list.viewport().mapToGlobal(pos))
+        if chosen is insert:
+            self._insert_recent()
+        elif chosen is i2v:
+            self._prepare_i2v(asset)
+        elif chosen is copy:
+            self._copy_asset(asset)
+        elif chosen is remove:
+            self._forget_recent(asset)
 
     # -- importers ------------------------------------------------------
 
@@ -533,6 +667,7 @@ class RepoPanel(QFrame):
             self._assets.clear()
             for asset in assets:
                 self._add_asset(asset)
+            self._remember_recent(assets)
             self.load_more.setEnabled(False)
             text = (f"Imported {len(assets)} image(s) from GitHub" if assets
                     else "No images found in that repository path")
@@ -543,6 +678,7 @@ class RepoPanel(QFrame):
             return
         asset, path = payload
         self._add_asset(asset)
+        self._remember_recent([asset])
         for index in range(self.results.count()):
             item = self.results.item(index)
             if item.data(Qt.ItemDataRole.UserRole) == asset.id:
@@ -569,13 +705,14 @@ class RepoPanel(QFrame):
 
     def _copy_attribution(self):
         assets = self.selected_assets()
-        if not assets:
-            return
+        if assets:
+            self._copy_asset(assets[0])
+
+    def _copy_asset(self, asset: RemoteAsset):
         try:
-            text = self.manager.attribution(assets[0])
+            text = self.manager.attribution(asset)
         except Exception:
-            text = assets[0].attribution
-        from PySide6.QtWidgets import QApplication
+            text = asset.attribution
         QApplication.clipboard().setText(text)
         self.status.setText("Attribution copied.")
         self.statusMessage.emit("Attribution copied.")

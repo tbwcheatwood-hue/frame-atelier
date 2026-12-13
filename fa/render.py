@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import contextlib
+import json
 import logging
 import math
 import os
@@ -16,6 +17,8 @@ import time
 
 from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont, ImageMath, ImageOps
 
+from fa.anim import animated, has_animation
+from fa.audio import mux_plan
 from fa.contracts import (
     BLEND_MODES,
     VIDEO_DEFAULTS,
@@ -31,6 +34,15 @@ _BG = (11, 23, 34)
 _MAX_PIXELS = 4096 * 2160
 _MAX_SIDE = 4096
 _CACHE = 96 * 1024 * 1024
+
+# Video export decodes a run of frames in one FFmpeg pass; previews ask for a
+# single moment and keep the one-frame path.  A batch is also capped by bytes
+# so a 4K clip cannot push the video cache far past its budget.
+_VIDEO_BATCH_FRAMES = 12
+_VIDEO_BATCH_BYTES = 32 * 1024 * 1024
+_VIDEO_BATCH_TIMEOUT = 120
+_VIDEO_MAX_SIDE = (3840, 2160)
+_VIDEO_WINDOWS_PER_CLIP = 4
 
 _VERT = """
 #version 330
@@ -102,6 +114,15 @@ def _signature(p):
     path = Path(p).resolve()
     info = path.stat()
     return str(path), info.st_mtime_ns, info.st_size
+
+
+def _json_seconds(value):
+    """Return a non-negative duration from a JSON value, or None."""
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError):
+        return None
+    return max(0.0, seconds) if math.isfinite(seconds) else None
 
 
 def _text(content):
@@ -244,6 +265,11 @@ class Renderer:
         self._sprites = _Cache()
         self._videos = _Cache()
         self._video_info_cache = {}
+        # Signature -> decoded windows (start, rate, count).  The list is
+        # bounded so a long export cannot grow it without limit.
+        self._video_windows: dict[tuple, list[tuple[float, float, int]]] = {}
+        # Only the video export path turns batching on.
+        self.batch_video = False
         self._cache_hits = 0
         self._cache_misses = 0
         self._context = None
@@ -284,6 +310,7 @@ class Renderer:
         self._sprites.clear()
         self._videos.clear()
         self._video_info_cache.clear()
+        self._video_windows.clear()
         if self._context is not None:
             self._textures.clear()
         self._cache_hits = 0
@@ -300,6 +327,7 @@ class Renderer:
         self._sprites.clear()
         self._videos.clear()
         self._video_info_cache.clear()
+        self._video_windows.clear()
 
     def __enter__(self):
         return self
@@ -310,41 +338,44 @@ class Renderer:
     # -- source loading -------------------------------------------------
 
     def _video_info(self, path):
+        """Return cached ``duration``, ``width`` and ``height`` for a clip."""
         try:
             key = _signature(path)
         except OSError:
             return None
         if key in self._video_info_cache:
             return self._video_info_cache[key]
-        duration = None
+        info = {"duration": None, "width": 0, "height": 0}
         probe = shutil.which("ffprobe")
         if probe:
             try:
                 out = subprocess.check_output(
-                    [probe, "-v", "error", "-show_entries", "format=duration",
-                     "-of", "default=nw=1:nk=1", path],
+                    [probe, "-v", "error", "-select_streams", "v:0",
+                     "-show_entries", "stream=width,height,duration:format=duration",
+                     "-of", "json", path],
                     stderr=subprocess.DEVNULL, timeout=15, text=True)
-                duration = max(0.0, float(out.strip()))
-            except (OSError, ValueError, subprocess.SubprocessError):
-                duration = None
-        self._video_info_cache[key] = duration
-        return duration
+                payload = json.loads(out)
+                streams = payload.get("streams") or []
+                if streams and isinstance(streams[0], dict):
+                    info["width"] = max(0, int(streams[0].get("width") or 0))
+                    info["height"] = max(0, int(streams[0].get("height") or 0))
+                    info["duration"] = _json_seconds(streams[0].get("duration"))
+                fmt = payload.get("format") or {}
+                info["duration"] = info["duration"] or _json_seconds(fmt.get("duration"))
+            except (OSError, ValueError, TypeError, AttributeError,
+                    subprocess.SubprocessError):
+                # A clip that cannot be probed still renders through the
+                # single-frame path, which needs only its path.
+                info = {"duration": None, "width": 0, "height": 0}
+        self._video_info_cache[key] = info
+        return info
 
-    def _video_frame(self, layer, time_seconds):
-        path = layer.get("path")
-        if not path:
-            return None
-        try:
-            signature = _signature(path)
-        except OSError:
-            return None
-        ffmpeg = shutil.which("ffmpeg")
-        if not ffmpeg:
-            return None
+    @staticmethod
+    def _video_local(layer, time_seconds, duration):
+        """Map a timeline moment to a local source time for a clip layer."""
         fps = max(0.001, _number(layer.get("fps", VIDEO_DEFAULTS["fps"]), 24.0, 0.001, 240))
         trim_in = max(0.0, _number(layer.get("trim_in", 0), 0.0, 0, 36_000))
         trim_out = layer.get("trim_out")
-        duration = self._video_info(path)
         upper = min(36_000.0, duration) if duration else 36_000.0
         end = _number(trim_out, duration if duration else trim_in + 3600.0,
                       trim_in, max(trim_in, upper))
@@ -360,31 +391,123 @@ class Renderer:
                 local = period - local
         else:
             local = local % span
-        local = max(0.0, local)
-        key = ("video", signature, round(trim_in + local, 6))
-        cached = self._videos.get(key)
-        if cached is not None:
-            return key, cached
+        return max(0.0, local), trim_in
+
+    def _video_from_window(self, signature, source_time):
+        """Return a cached frame from an earlier batch, or None."""
+        for start, rate, count in self._video_windows.get(signature, ()):
+            index = int(round((source_time - start) * rate))
+            if not 0 <= index < count:
+                continue
+            exact = start + index / rate
+            # Half a frame of tolerance keeps float rounding from forcing a
+            # second decode of the same batch.
+            if abs(source_time - exact) > 0.5 / rate:
+                continue
+            frame = self._videos.get(("video", signature, round(exact, 6)))
+            if frame is not None:
+                return frame
+        return None
+
+    def _decode_video_frame(self, ffmpeg, path, source_time):
+        """Decode exactly one frame through a temporary PNG."""
         fd, temp = tempfile.mkstemp(prefix=".frame-video-", suffix=".png")
         os.close(fd)
         try:
             subprocess.run(
                 [ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error",
-                 "-ss", f"{trim_in + local:.6f}", "-i", path, "-frames:v", "1",
+                 "-ss", f"{source_time:.6f}", "-i", path, "-frames:v", "1",
                  "-y", temp],
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
             with Image.open(temp) as raw:
                 frame_image = raw.convert("RGBA")
-            frame_image.thumbnail((3840, 2160), Image.Resampling.LANCZOS)
-            self._videos.put(key, frame_image, frame_image.width * frame_image.height * 4)
-            return key, frame_image
+            frame_image.thumbnail(_VIDEO_MAX_SIDE, Image.Resampling.LANCZOS)
+            return frame_image
         except (OSError, ValueError, subprocess.SubprocessError, Image.DecompressionBombError):
             return None
         finally:
             with contextlib.suppress(OSError):
                 os.unlink(temp)
 
-    def _source(self, layer, time_seconds=0):
+    def _decode_video_batch(self, ffmpeg, path, signature, start, rate, info):
+        """Decode ``start`` onward once and cache every frame in the run."""
+        width = int(info.get("width") or 0)
+        height = int(info.get("height") or 0)
+        if width <= 0 or height <= 0:
+            return []
+        factor = min(1.0, _VIDEO_MAX_SIDE[0] / width, _VIDEO_MAX_SIDE[1] / height)
+        out_w = max(2, int(round(width * factor)))
+        out_h = max(2, int(round(height * factor)))
+        frame_bytes = out_w * out_h * 4
+        count = max(1, min(_VIDEO_BATCH_FRAMES, _VIDEO_BATCH_BYTES // frame_bytes))
+        try:
+            result = subprocess.run(
+                [ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error",
+                 "-ss", f"{start:.6f}", "-i", path,
+                 "-vf", f"fps={rate:g},scale={out_w}:{out_h}:flags=lanczos",
+                 "-frames:v", str(count), "-an", "-sn",
+                 "-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1"],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                timeout=_VIDEO_BATCH_TIMEOUT)
+        except (OSError, subprocess.SubprocessError):
+            return []
+        raw = result.stdout or b""
+        if result.returncode or not raw:
+            return []
+        frames = []
+        for offset in range(0, len(raw) - frame_bytes + 1, frame_bytes):
+            try:
+                frames.append(Image.frombytes(
+                    "RGBA", (out_w, out_h), raw[offset:offset + frame_bytes]))
+            except ValueError:
+                break
+        if not frames:
+            return []
+        for index, frame_image in enumerate(frames):
+            key = ("video", signature, round(start + index / rate, 6))
+            self._videos.put(key, frame_image,
+                             frame_image.width * frame_image.height * 4)
+        windows = self._video_windows.setdefault(signature, [])
+        windows.append((start, rate, len(frames)))
+        del windows[:-_VIDEO_WINDOWS_PER_CLIP]
+        return frames
+
+    def _video_frame(self, layer, time_seconds, project_fps=30):
+        path = layer.get("path")
+        if not path:
+            return None
+        try:
+            signature = _signature(path)
+        except OSError:
+            return None
+        ffmpeg = shutil.which("ffmpeg")
+        if not ffmpeg:
+            return None
+        info = self._video_info(path) or {}
+        local, trim_in = self._video_local(layer, time_seconds, info.get("duration"))
+        source_time = trim_in + local
+        key = ("video", signature, round(source_time, 6))
+        rate = max(1.0, _number(project_fps, 30.0, 1, 120))
+        if self.batch_video:
+            frame_image = self._video_from_window(signature, source_time)
+            if frame_image is not None:
+                return key, frame_image
+            frames = self._decode_video_batch(ffmpeg, path, signature, source_time,
+                                              rate, info)
+            if frames:
+                return key, frames[0]
+            # An unusual container may refuse a rawvideo pipe; the one-frame
+            # path below keeps the export working and reports failure normally.
+        cached = self._videos.get(key)
+        if cached is not None:
+            return key, cached
+        frame_image = self._decode_video_frame(ffmpeg, path, source_time)
+        if frame_image is None:
+            return None
+        self._videos.put(key, frame_image, frame_image.width * frame_image.height * 4)
+        return key, frame_image
+
+    def _source(self, layer, time_seconds=0, fps=30):
         kind = layer.get("kind")
         if kind == "text":
             text = str(layer.get("text", ""))[:180]
@@ -395,7 +518,7 @@ class Renderer:
                 self._images.put(key, cached, cached.width * cached.height * 4)
             return key, cached
         if kind == "video":
-            return self._video_frame(layer, time_seconds)
+            return self._video_frame(layer, time_seconds, fps)
         if kind != "image" or not layer.get("path"):
             return None
         try:
@@ -458,6 +581,7 @@ class Renderer:
 
     def _plans(self, project, seconds, w, h):
         length = _number(project.get("duration", 10), 10, .01, 600)
+        frame_rate = _number(project.get("fps", 30), 30, 1, 120)
         phase = _number(seconds, 0, 0, length) / length * math.tau
         camera = _number(project.get("camera", 1), 1, -5, 5)
         shot_w = w
@@ -466,8 +590,9 @@ class Renderer:
                 continue
             if not effective_visibility(project, layer):
                 continue
+            layer = animated(layer, seconds)
             opacity = _number(layer.get("opacity", 1), 1, 0, 1)
-            if opacity <= 0 or (source := self._source(layer, seconds)) is None:
+            if opacity <= 0 or (source := self._source(layer, seconds, frame_rate)) is None:
                 continue
             key, image = source
             scale = _number(layer.get("scale", 1), 1, .02, 10)
@@ -492,10 +617,13 @@ class Renderer:
             if dx + out_w > 0 and dy + out_h > 0 and dx < w and dy < h:
                 yield key, image, (dx, dy, out_w, out_h), opacity, layer
 
-    def _prepare_sprite(self, key, image, rect, opacity, layer, w, h):
+    def _prepare_sprite(self, key, image, rect, opacity, layer, w, h, time_seconds=0):
         rotation = _number(layer.get("rotation", 0), 0, -180, 180)
+        # The sampled time is part of the key so a keyed layer can never reuse
+        # a sprite prepared for another moment on the timeline.
         signature = (_effects_signature(layer), round(opacity, 4), tuple(round(v, 3) for v in rect),
-                     (w, h), layer.get("blend_mode", "normal"), round(rotation, 2))
+                     (w, h), layer.get("blend_mode", "normal"), round(rotation, 2),
+                     round(float(time_seconds), 6))
         sprite_key = (key, signature)
         cached = self._sprites.get(sprite_key)
         if cached is not None:
@@ -526,10 +654,11 @@ class Renderer:
 
     # -- compositing ----------------------------------------------------
 
-    def _render_cpu(self, plans, w, h):
+    def _render_cpu(self, plans, w, h, time_seconds=0):
         dest = Image.new("RGBA", (w, h), (*_BG, 255))
         for key, img, rect, opacity, layer in plans:
-            prepared = self._prepare_sprite(key, img, rect, opacity, layer, w, h)
+            prepared = self._prepare_sprite(key, img, rect, opacity, layer, w, h,
+                                            time_seconds)
             if prepared is None:
                 continue
             sprite, left, top = prepared
@@ -575,6 +704,10 @@ class Renderer:
                 continue
             if not effective_visibility(project, layer):
                 continue
+            # Eased motion can animate opacity or rotation, so take the CPU
+            # path whenever any layer carries keys.
+            if has_animation(layer):
+                return True
             if _number(layer.get("opacity", 1), 1, 0, 1) <= 0:
                 continue
             if layer.get("blend_mode", "normal") not in ("normal", None):
@@ -592,14 +725,16 @@ class Renderer:
         plans = self._plans(project, time_seconds, w, h)
         if self._context is not None and not self._needs_cpu(project):
             return self._render_gl(plans, w, h)
-        return self._render_cpu(plans, w, h)
+        return self._render_cpu(plans, w, h, time_seconds)
 
     def export_still(self, project, path, width, height, time_seconds=0, **kwargs):
         kwargs.setdefault("backend", self.backend)
         return export_still(project, path, width, height, time_seconds, **kwargs)
 
-    def export_video(self, project, path, width, height, progress=None, cancel=None):
-        return export_video(project, path, width, height, progress, cancel, self.backend)
+    def export_video(self, project, path, width, height, progress=None, cancel=None,
+                     *, start=0.0, end=None):
+        return export_video(project, path, width, height, progress, cancel, self.backend,
+                            start=start, end=end)
 
 
 # ---------------------------------------------------------------------------
@@ -717,8 +852,34 @@ def _encoder_args(suffix, quality):
     raise ValueError("Video export supports .mp4, .webm and .gif.")
 
 
+def export_range(project, start=0.0, end=None) -> tuple[float, float]:
+    """Resolve and validate an export range against the project duration."""
+    try:
+        duration = float(project.get("duration", 10))
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError("Invalid project duration.") from exc
+    if not math.isfinite(duration) or not 0 < duration <= 600:
+        raise ValueError("Invalid project duration.")
+    try:
+        first = float(start if start is not None else 0.0)
+        last = duration if end is None else float(end)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError("Export start and end must be numbers.") from exc
+    if not math.isfinite(first) or first < 0:
+        raise ValueError("Export start must be zero or more seconds.")
+    if first >= duration:
+        raise ValueError(
+            f"Export start must be before the project end ({duration:g} s).")
+    if not math.isfinite(last):
+        raise ValueError("Export end must be a finite number of seconds.")
+    last = min(last, duration)
+    if last <= first:
+        raise ValueError("Export end must be after the start.")
+    return first, last
+
+
 def _export_video(project, path, width, height, suffix, progress=None, cancel=None,
-                  backend="auto", crf=19):
+                  backend="auto", crf=19, *, start=0.0, end=None):
     out = Path(path).expanduser().absolute()
     if out.suffix.lower() != suffix:
         raise ValueError(f"Export requires a {suffix} destination.")
@@ -726,10 +887,10 @@ def _export_video(project, path, width, height, suffix, progress=None, cancel=No
     if min(w, h) <= 0 or (w | h) & 1 or w * h > _MAX_PIXELS or max(w, h) > _MAX_SIDE:
         raise ValueError("Video dimensions must be positive, even, and at most 4096 × 2160 pixels.")
     fps = int(project.get("fps", 30))
-    duration = float(project.get("duration", 10))
-    if not (1 <= fps <= 120 and .01 <= duration <= 600):
+    if not 1 <= fps <= 120:
         raise ValueError("Invalid project duration or frame rate.")
-    frames = max(1, round(duration * fps))
+    render_start, render_end = export_range(project, start, end)
+    frames = max(1, round((render_end - render_start) * fps))
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
         raise RuntimeError(f"FFmpeg is not installed. Install it to export {suffix.upper()[1:]}.")
@@ -741,22 +902,33 @@ def _export_video(project, path, width, height, suffix, progress=None, cancel=No
     cmd = [ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
            "-f", "rawvideo", "-pix_fmt", "rgb24", "-video_size", f"{w}x{h}",
            "-framerate", str(fps), "-i", "pipe:0"]
-    if suffix != ".gif":
-        cmd += ["-map", "0:v"]
-    cmd += ["-an"]
+    audio = mux_plan(project.get("audio"), suffix, render_start, render_end,
+                     frames / fps)
+    if audio is not None:
+        cmd += audio["input_args"]
+        cmd += ["-map", "0:v", "-filter_complex",
+                f"[1:a]{audio['filter']}[a]", "-map", "[a]"]
+        cmd += audio["codec_args"]
+        cmd += ["-shortest"]
+    elif suffix != ".gif":
+        cmd += ["-map", "0:v", "-an"]
     cmd += _encoder_args(suffix, crf)
     cmd += [tmp]
     proc = None
     try:
         with tempfile.TemporaryFile() as errors, Renderer(backend) as renderer:
             renderer.check_assets(project)
+            # Decode each clip in batches during the export loop; the preview
+            # path keeps its one-frame behaviour.
+            renderer.batch_video = True
             proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
                                     stderr=errors, bufsize=0)
             try:
                 for index in range(frames):
                     if _cancelled(cancel):
                         raise ExportCancelled("Export canceled.")
-                    pixels = renderer.render(project, index / fps, w, h).tobytes()
+                    moment = render_start + index / fps
+                    pixels = renderer.render(project, moment, w, h).tobytes()
                     _feed_pipe(proc, pixels, cancel)
                     if progress is not None:
                         progress((index + 1) / frames * .98)
@@ -800,28 +972,38 @@ def _export_video(project, path, width, height, suffix, progress=None, cancel=No
         Path(tmp).unlink(missing_ok=True)
 
 
-def export_mp4(project, path, width, height, progress=None, cancel=None, backend="auto"):
+def export_mp4(project, path, width, height, progress=None, cancel=None, backend="auto",
+               *, start=0.0, end=None):
     """Render and atomically replace an MP4 at path using installed FFmpeg."""
-    return _export_video(project, path, width, height, ".mp4", progress, cancel, backend)
+    return _export_video(project, path, width, height, ".mp4", progress, cancel, backend,
+                         start=start, end=end)
 
 
-def export_webm(project, path, width, height, progress=None, cancel=None, backend="auto"):
-    return _export_video(project, path, width, height, ".webm", progress, cancel, backend, crf=32)
+def export_webm(project, path, width, height, progress=None, cancel=None, backend="auto",
+                *, start=0.0, end=None):
+    return _export_video(project, path, width, height, ".webm", progress, cancel, backend,
+                         crf=32, start=start, end=end)
 
 
-def export_gif(project, path, width, height, progress=None, cancel=None, backend="auto"):
-    return _export_video(project, path, width, height, ".gif", progress, cancel, backend, crf=19)
+def export_gif(project, path, width, height, progress=None, cancel=None, backend="auto",
+               *, start=0.0, end=None):
+    return _export_video(project, path, width, height, ".gif", progress, cancel, backend,
+                         crf=19, start=start, end=end)
 
 
-def export_video(project, path, width, height, progress=None, cancel=None, backend="auto"):
+def export_video(project, path, width, height, progress=None, cancel=None, backend="auto",
+                 *, start=0.0, end=None):
     """Dispatch MP4/WebM/GIF export by destination suffix."""
     suffix = Path(path).suffix.lower()
     if suffix == ".mp4":
-        return export_mp4(project, path, width, height, progress, cancel, backend)
+        return export_mp4(project, path, width, height, progress, cancel, backend,
+                          start=start, end=end)
     if suffix == ".webm":
-        return export_webm(project, path, width, height, progress, cancel, backend)
+        return export_webm(project, path, width, height, progress, cancel, backend,
+                           start=start, end=end)
     if suffix == ".gif":
-        return export_gif(project, path, width, height, progress, cancel, backend)
+        return export_gif(project, path, width, height, progress, cancel, backend,
+                          start=start, end=end)
     raise ValueError("Video export supports .mp4, .webm and .gif.")
 
 

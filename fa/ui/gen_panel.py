@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 from PySide6.QtCore import QObject, QTimer, Qt, Signal
@@ -18,6 +19,8 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QDoubleSpinBox, QFormLayout
 
 from fa.contracts import GenRequest, GenSettings
 from fa.gen import make_backend
+from fa.gen.enhance import enhance_clip
+from fa.gen.history_store import GenHistoryStore, record_to_settings
 from fa.gen.i2v_prep import prepare_i2v_image, target_size
 
 
@@ -151,6 +154,8 @@ class QSliderCompat(QWidget):
 class _TestBridge(QObject):
     done = Signal(bool, str, object)
     models = Signal(object, str)
+    loras = Signal(object, str)
+    enhanced = Signal(str, str, str)
 
 
 def _prompt_edit():
@@ -170,6 +175,10 @@ class GenPanel(QFrame):
     def __init__(self, queue, parent=None):
         super().__init__(parent)
         self.queue = queue
+        self.history_store = (getattr(queue, "history_store", None)
+                              or self._attach_history(queue))
+        self._history_by_id = {}
+        self._seen_history = 0
         self.canvas_provider = None
         self.layer_provider = None
         self.pre_generate = None
@@ -180,11 +189,16 @@ class GenPanel(QFrame):
         self._closed = False
         self._models_busy = False
         self._models_loaded = False
+        self._loras_busy = False
+        self._enhance_busy = False
+        self._enhance_done_for = None
         self._executor = concurrent.futures.ThreadPoolExecutor(
             max_workers=1, thread_name_prefix="fa-gen-test")
         self._test_bridge = _TestBridge(self)
         self._test_bridge.done.connect(self._test_done)
         self._test_bridge.models.connect(self._models_done)
+        self._test_bridge.loras.connect(self._loras_done)
+        self._test_bridge.enhanced.connect(self._enhanced_done)
         self.setObjectName("panel")
         layout = QVBoxLayout(self)
         layout.setContentsMargins(10, 10, 10, 10)
@@ -225,10 +239,26 @@ class GenPanel(QFrame):
         self.status.setWordWrap(True)
         self.status.setObjectName("scene")
         layout.addWidget(self.status)
+        self.refresh_history()
         self.timer = QTimer(self)
         self.timer.setInterval(300)
         self.timer.timeout.connect(self.refresh_jobs)
         self.timer.start()
+
+    @staticmethod
+    def _attach_history(queue):
+        """Give the queue a per-user store unless it already has one."""
+        attach = getattr(queue, "attach_history", None)
+        if not callable(attach):
+            return None
+        try:
+            store = GenHistoryStore()
+        except OSError as exc:
+            sys.stderr.write(
+                f"Frame Atelier: generation history unavailable ({exc})\n")
+            return None
+        attach(store)
+        return store
 
     # -- tabs -----------------------------------------------------------
 
@@ -265,6 +295,10 @@ class GenPanel(QFrame):
         form.addRow("Negative", self.image_negative)
         self.image_model = self._model_combo("Optional model override")
         form.addRow("Model", self.image_model)
+        self.image_lora = self._lora_combo()
+        form.addRow("LoRA", self.image_lora)
+        self.image_lora_strength = self._lora_strength_spin()
+        form.addRow("LoRA strength", self.image_lora_strength)
         advanced.addLayout(form)
 
         grid = QGridLayout()
@@ -379,6 +413,10 @@ class GenPanel(QFrame):
         form.addRow("Negative", self.video_negative)
         self.video_model = self._model_combo("Optional model override")
         form.addRow("Model", self.video_model)
+        self.video_lora = self._lora_combo()
+        form.addRow("LoRA", self.video_lora)
+        self.video_lora_strength = self._lora_strength_spin()
+        form.addRow("LoRA strength", self.video_lora_strength)
         advanced.addLayout(form)
 
         grid = QGridLayout()
@@ -517,6 +555,50 @@ class GenPanel(QFrame):
         buttons.addWidget(self.cancel_job)
         buttons.addWidget(self.cancel_all)
         layout.addLayout(buttons)
+
+        history_title = QLabel("SAVED HISTORY")
+        history_title.setObjectName("sectiontitle")
+        layout.addWidget(history_title)
+        self.history_list = QListWidget()
+        self.history_list.setMaximumHeight(120)
+        self.history_list.itemDoubleClicked.connect(lambda _: self.reuse_history())
+        layout.addWidget(self.history_list)
+        history_buttons = QHBoxLayout()
+        self.reuse_button = QPushButton("Reuse settings")
+        self.reuse_button.setToolTip(
+            "Load this job's prompt, model, seed and size into the tabs.")
+        self.reuse_button.clicked.connect(self.reuse_history)
+        history_buttons.addWidget(self.reuse_button)
+        layout.addLayout(history_buttons)
+
+        enhance_title = QLabel("ENHANCE RESULT")
+        enhance_title.setObjectName("sectiontitle")
+        layout.addWidget(enhance_title)
+        enhance_form = QFormLayout()
+        enhance_form.setContentsMargins(0, 0, 0, 0)
+        enhance_form.setVerticalSpacing(6)
+        enhance_form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
+        self.enhance_scale = QComboBox()
+        for label, value in (("1x", "1.0"), ("1.5x", "1.5"), ("2x", "2.0"),
+                             ("3x", "3.0"), ("4x", "4.0")):
+            self.enhance_scale.addItem(label, value)
+        self.enhance_scale.setCurrentIndex(2)
+        enhance_form.addRow("Upscale", self.enhance_scale)
+        self.enhance_fps = QComboBox()
+        self.enhance_fps.addItem("Keep", "")
+        for rate in (24, 30, 60, 120):
+            self.enhance_fps.addItem(str(rate), str(rate))
+        enhance_form.addRow("Frame rate", self.enhance_fps)
+        layout.addLayout(enhance_form)
+        self.enhance_button = QPushButton("Upscale / interpolate clip")
+        self.enhance_button.setToolTip(
+            "Write a larger or smoother copy of the selected job's clip with FFmpeg.")
+        self.enhance_button.setEnabled(False)
+        self.enhance_button.clicked.connect(self.enhance_result)
+        layout.addWidget(self.enhance_button)
+        self.enhance_status = QLabel("Select a finished job with a clip.")
+        self.enhance_status.setWordWrap(True)
+        layout.addWidget(self.enhance_status)
         return page
 
     def _settings_tab(self):
@@ -545,13 +627,39 @@ class GenPanel(QFrame):
         self.model_button = QPushButton("Refresh checkpoints")
         self.model_button.clicked.connect(self.refresh_models)
         form.addRow(self.model_button)
+        self.lora_button = QPushButton("Refresh LoRA list")
+        self.lora_button.clicked.connect(self.refresh_loras)
+        form.addRow(self.lora_button)
         self.model_status = QLabel("The checkpoint list is read from ComfyUI.")
         self.model_status.setWordWrap(True)
         form.addRow(self.model_status)
+        self.lora_status = QLabel("The LoRA list is read from ComfyUI.")
+        self.lora_status.setWordWrap(True)
+        form.addRow(self.lora_status)
         self.backend_status = QLabel("")
         self.backend_status.setWordWrap(True)
         form.addRow(self.backend_status)
+        self.backend.currentIndexChanged.connect(self._backend_changed)
+        self._sync_lora_controls()
         return page
+
+    @staticmethod
+    def _lora_combo():
+        combo = QComboBox()
+        combo.addItem("None", "")
+        combo.setEnabled(False)
+        combo.setToolTip("Optional ComfyUI LoRA. Refresh the list in Backend settings.")
+        return combo
+
+    @staticmethod
+    def _lora_strength_spin():
+        spin = QDoubleSpinBox()
+        spin.setRange(0, 2)
+        spin.setSingleStep(.05)
+        spin.setDecimals(2)
+        spin.setValue(1.0)
+        spin.setEnabled(False)
+        return spin
 
     @staticmethod
     def _model_combo(placeholder):
@@ -655,6 +763,9 @@ class GenPanel(QFrame):
             fps=int(self.video_fps.value()),
             motion_strength=float(self.video_motion.value()),
             duration=float(self.video_duration.value()) if video else None,
+            lora=str((self.video_lora if video else self.image_lora).currentData() or ""),
+            lora_strength=float((self.video_lora_strength if video
+                                 else self.image_lora_strength).value()),
         )
         if not request.prompt:
             self.status.setText("Add a prompt before generating.")
@@ -734,6 +845,77 @@ class GenPanel(QFrame):
     def _cancel_job(self):
         if self._selected_job:
             self.queue.cancel(self._selected_job)
+
+    def _selected_clip(self):
+        """Return the selected job and its first clip result, if any."""
+        job = self.queue.get(self._selected_job) if self._selected_job else None
+        if job is None:
+            return None, None
+        clip = next((str(path) for path in job.results
+                     if Path(path).suffix.lower() in (".mp4", ".webm", ".gif")), None)
+        return job, clip
+
+    def _sync_enhance_controls(self):
+        _, clip = self._selected_clip()
+        self.enhance_button.setEnabled(bool(clip) and not self._enhance_busy)
+        if self._enhance_busy:
+            return
+        if not clip:
+            self.enhance_status.setText("Select a finished job with a clip.")
+        elif self._selected_job != self._enhance_done_for:
+            self.enhance_status.setText("Selected job clip ready.")
+
+    def enhance_result(self):
+        """Upscale or interpolate the selected job's clip in the background."""
+        job, clip = self._selected_clip()
+        if job is None or clip is None:
+            self.enhance_status.setText("Select a finished job with a clip first.")
+            return
+        if self._enhance_busy:
+            return
+        scale = float(self.enhance_scale.currentData() or 1.0)
+        fps = self.enhance_fps.currentData() or None
+        self._enhance_busy = True
+        self._sync_enhance_controls()
+        self.enhance_status.setText("Enhancing the clip with FFmpeg…")
+
+        def work():
+            try:
+                return str(enhance_clip(clip, scale=scale, fps=fps)), ""
+            except Exception as exc:
+                return "", str(exc)
+
+        future = self._executor.submit(work)
+        future.add_done_callback(lambda item: self._enhance_ready(item, job.id))
+
+    def _enhance_ready(self, future, job_id):
+        if self._closed:
+            return
+        try:
+            path, error = future.result()
+        except Exception as exc:
+            path, error = "", str(exc)
+        self._test_bridge.enhanced.emit(str(job_id), str(path), str(error))
+
+    def _enhanced_done(self, job_id, path, error=""):
+        self._enhance_busy = False
+        if self._closed:
+            return
+        job = self.queue.get(job_id) if job_id else None
+        self._enhance_done_for = job_id
+        if error or not path:
+            self.enhance_status.setText("Could not enhance the clip.")
+            self._show_error(error or "Could not enhance the clip.")
+        elif job is None:
+            self.enhance_status.setText(f"Saved {path}")
+        else:
+            job.results.append(path)
+            job.metadata = dict(getattr(job, "metadata", {}) or {})
+            job.metadata["enhanced"] = path
+            self.enhance_status.setText(f"Saved {Path(path).name}")
+            self.statusMessage.emit(f"Enhanced clip saved: {path}")
+        self._sync_enhance_controls()
+        self.refresh_jobs()
 
     def free_vram(self):
         self.status.setText("Releasing VRAM…")
@@ -842,6 +1024,74 @@ class GenPanel(QFrame):
                 combo.setCurrentIndex(0)
             combo.blockSignals(False)
 
+    def _backend_changed(self, *_):
+        self._sync_lora_controls()
+
+    def _sync_lora_controls(self):
+        """LoRA controls only apply to the ComfyUI backend."""
+        comfy = self.backend.currentText() == "ComfyUI"
+        for widget in (self.image_lora, self.video_lora,
+                       self.image_lora_strength, self.video_lora_strength):
+            widget.setEnabled(comfy)
+        self.lora_button.setEnabled(comfy and not self._loras_busy)
+
+    def refresh_loras(self):
+        """Read the LoRA list from ComfyUI off the UI thread."""
+        if self._closed or self._loras_busy:
+            return
+        if self.backend.currentText() != "ComfyUI":
+            self.lora_status.setText("Only ComfyUI reports a LoRA list.")
+            return
+        settings = self.settings()
+        self._loras_busy = True
+        self._sync_lora_controls()
+        self.lora_status.setText("Reading ComfyUI LoRAs…")
+
+        def probe():
+            try:
+                return list(make_backend(settings).list_loras() or []), ""
+            except Exception as exc:
+                return [], str(exc)
+
+        future = self._executor.submit(probe)
+        future.add_done_callback(self._loras_ready)
+
+    def _loras_ready(self, future):
+        if self._closed:
+            return
+        try:
+            names, error = future.result()
+        except Exception as exc:
+            names, error = [], str(exc)
+        self._test_bridge.loras.emit(list(names or []), str(error or ""))
+
+    def _loras_done(self, names, error=""):
+        if self._closed:
+            return
+        self._loras_busy = False
+        self._sync_lora_controls()
+        names = [str(name) for name in (names or []) if str(name).strip()]
+        self.set_loras(names)
+        if names:
+            self.lora_status.setText(f"{len(names)} LoRA(s) available.")
+        else:
+            self.lora_status.setText(
+                error or "No LoRAs installed in ComfyUI/models/loras")
+
+    def set_loras(self, names):
+        """Fill both LoRA pickers, keeping each current choice when possible."""
+        names = [str(name).strip() for name in (names or []) if str(name).strip()]
+        for combo in (self.image_lora, self.video_lora):
+            current = combo.currentData() or ""
+            combo.blockSignals(True)
+            combo.clear()
+            combo.addItem("None", "")
+            for name in names:
+                combo.addItem(name, name)
+            index = combo.findData(current) if current else 0
+            combo.setCurrentIndex(index if index >= 0 else 0)
+            combo.blockSignals(False)
+
     def showEvent(self, event):
         super().showEvent(event)
         if not self._models_loaded:
@@ -870,6 +1120,88 @@ class GenPanel(QFrame):
         job = self.queue.get(current) if current else None
         if job is not None:
             self._show_job(job)
+        if self.history_store is not None:
+            records = self.history_store.records()
+            if len(records) != self._seen_history:
+                self.refresh_history()
+
+    # -- saved history --------------------------------------------------
+
+    def refresh_history(self):
+        """Show persisted finished jobs below the live queue."""
+        records = self.history_store.records() if self.history_store is not None else []
+        current = (self.history_list.currentItem().data(Qt.ItemDataRole.UserRole)
+                   if self.history_list.currentItem() else None)
+        self._history_by_id = {}
+        self.history_list.blockSignals(True)
+        self.history_list.clear()
+        for record in records:
+            status = str(record.get("status") or "")
+            record_id = str(record.get("id") or "")
+            if status not in ("done", "failed") or not record_id:
+                continue
+            self._history_by_id[record_id] = record
+            item = QListWidgetItem(self._history_label(record))
+            item.setData(Qt.ItemDataRole.UserRole, record_id)
+            self.history_list.addItem(item)
+            if record_id == current:
+                self.history_list.setCurrentItem(item)
+        self.history_list.blockSignals(False)
+        self._seen_history = len(records)
+        self.reuse_button.setEnabled(bool(self._history_by_id))
+
+    @staticmethod
+    def _history_label(record):
+        prompt = " ".join(str(record.get("prompt") or "").split())
+        if len(prompt) > 44:
+            prompt = prompt[:41] + "…"
+        try:
+            created = float(record.get("created") or 0)
+        except (TypeError, ValueError):
+            created = 0.0
+        when = (time.strftime("%m-%d %H:%M", time.localtime(created))
+                if created else "unknown time")
+        return (f"{str(record.get('mode') or '?').upper()} · "
+                f"{str(record.get('status') or '')} · {when} · "
+                f"{prompt or 'no prompt'}")
+
+    def reuse_history(self):
+        """Load a saved record into the matching tab without starting a job."""
+        item = self.history_list.currentItem()
+        if item is None:
+            self.status.setText("Select a saved job to reuse its settings.")
+            return
+        record = self._history_by_id.get(str(item.data(Qt.ItemDataRole.UserRole)))
+        if record is None:
+            self.status.setText("That history record is no longer available.")
+            return
+        values = record_to_settings(record)
+        if values["video"]:
+            self.tabs.setCurrentIndex(1)
+            self.video_mode.setCurrentIndex(1 if values["mode"] == "i2v" else 0)
+            self.video_prompt.setPlainText(values["prompt"])
+            self.video_negative.setPlainText(values["negative_prompt"])
+            self.video_model.setCurrentText(values["model"])
+            self.video_seed.setValue(int(values["seed"]))
+            self.video_width.setValue(int(values["width"]))
+            self.video_height.setValue(int(values["height"]))
+            self.video_frames.setValue(int(values["frames"]))
+            self.video_fps.setValue(int(values["fps"]))
+        else:
+            self.tabs.setCurrentIndex(0)
+            self.image_mode.setCurrentIndex(1 if values["mode"] == "i2i" else 0)
+            self.image_prompt.setPlainText(values["prompt"])
+            self.image_negative.setPlainText(values["negative_prompt"])
+            self.image_model.setCurrentText(values["model"])
+            self.image_seed.setValue(int(values["seed"]))
+            self.image_width.setValue(int(values["width"]))
+            self.image_height.setValue(int(values["height"]))
+        self.image_steps.setValue(int(values["steps"]))
+        self.image_cfg.setValue(float(values["cfg"]))
+        self.status.setText(
+            f"Loaded {values['mode'].upper()} settings from history. "
+            "Press Generate to run.")
+        self.statusMessage.emit(self.status.text())
 
     def _select_job(self, *_):
         item = self.jobs_list.currentItem()
@@ -922,3 +1254,4 @@ class GenPanel(QFrame):
         if video and video != self._loaded_video:
             self._loaded_video = video
             self.video_preview.load(video)
+        self._sync_enhance_controls()

@@ -76,6 +76,9 @@ with tempfile.TemporaryDirectory() as d:
     assert ui.llm_panel and ui.llm_panel.workflow.count()==5
     assert ui.llm_panel.unload_before.isChecked()
     assert hasattr(ui.gen_panel,"image_enhance") and hasattr(ui.gen_panel,"video_enhance")
+    # Clip enhancement controls exist and stay disabled without a clip result.
+    assert ui.gen_panel.enhance_scale.count()==5 and ui.gen_panel.enhance_fps.count()==5
+    assert not ui.gen_panel.enhance_button.isEnabled()
     # Canvas-first 3-zone shell: drawer starts closed and leaves >=65% width.
     assert not ui.drawer.isVisible() and not ui._drawer_open
     ui.resize(1380,900); app.processEvents()
@@ -202,6 +205,24 @@ with tempfile.TemporaryDirectory() as d:
         assert ui.gen_panel.video_source_preview.pixmap() is not None
         ui.gen_panel.clear_i2v_source()
         assert ui.gen_panel._i2v_source is None
+    # Keyframes: add two keys through the inspector, then undo each edit.
+    choose("truss")
+    ui.scrub.setValue(0)
+    ui.inspector.set_time(0.0)
+    ui.inspector._add_key("x")
+    assert len(ui.active()["keyframes"]["x"])==1
+    ui.inspector.motion_time.setValue(0.5)
+    ui.inspector.motion_value.setValue(0.4)
+    ui.inspector._apply_motion_key()
+    track=ui.active()["keyframes"]["x"]
+    assert len(track)==2 and track[1]["t"]==0.5 and track[1]["v"]==0.4
+    assert ui.inspector.motion_list.count()==2
+    ui.scrub.setValue(round(0.25*ui.project["fps"]))
+    app.processEvents()
+    ui.undo()
+    assert len(ui.active()["keyframes"]["x"])==1
+    ui.undo()
+    assert not ui.active().get("keyframes")
     ui.gen_panel.refresh_jobs(); app.processEvents()
     ui.project["duration"]=.25
     output=Path(d)/"from-ui.mp4"

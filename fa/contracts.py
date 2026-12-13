@@ -33,6 +33,9 @@ REPO_LABELS = {
     "unsplash": "Unsplash", "pexels": "Pexels", "pixabay": "Pixabay",
     "github": "GitHub Repo", "url": "Direct URL",
 }
+KEYFRAME_PROPS = ("x", "y", "scale", "rotation", "opacity", "depth")
+KEYFRAME_EASES = ("linear", "ease_in", "ease_out", "ease_in_out")
+KEYFRAME_LIMIT = 256
 ORIENTATIONS = ("all", "landscape", "portrait", "square")
 LICENSE_FILTERS = ("all", "public_domain", "cc", "commercial", "unknown")
 ASPECT_PRESETS: dict[str, tuple[int, int]] = {
@@ -133,7 +136,7 @@ def normalize_generation_metadata(value: Any) -> dict[str, Any] | None:
         return None
     allowed = ("engine", "model", "prompt", "negative_prompt", "seed",
                "steps", "cfg", "width", "height", "frames", "fps",
-               "duration", "workflow", "created")
+               "duration", "workflow", "created", "lora", "lora_strength")
     return {key: value[key] for key in allowed if key in value}
 
 
@@ -163,6 +166,21 @@ def normalize_layer(layer: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+def normalize_audio(value: Any) -> dict[str, Any] | None:
+    """Return a clean optional audio track, or None for legacy documents."""
+    if not isinstance(value, dict):
+        return None
+    path = value.get("path")
+    if not isinstance(path, str) or not path.strip():
+        return None
+    return {
+        "path": path,
+        "offset": _finite_float(value.get("offset"), 0.0),
+        "volume": min(2.0, max(0.0, _finite_float(value.get("volume"), 1.0))),
+        "muted": bool(value.get("muted", False)),
+    }
+
+
 def normalize_project(project: dict[str, Any]) -> dict[str, Any]:
     """Return a migrated copy of ``project`` with every additive default set."""
     if not isinstance(project, dict):
@@ -175,6 +193,7 @@ def normalize_project(project: dict[str, Any]) -> dict[str, Any]:
     out["schema_version"] = max(existing, SCHEMA_VERSION)
     defaults = project.get("generation_defaults")
     out["generation_defaults"] = dict(defaults) if isinstance(defaults, dict) else {}
+    out["audio"] = normalize_audio(project.get("audio"))
     layers = project.get("layers")
     out["layers"] = ([normalize_layer(layer) for layer in layers]
                      if isinstance(layers, (list, tuple)) else [])
@@ -335,6 +354,8 @@ class GenRequest:
     motion_strength: float = 1.0
     duration: float | None = None
     workflow: str = ""
+    lora: str = ""
+    lora_strength: float = 1.0
 
     def to_dict(self) -> dict[str, Any]:
         out = dataclasses.asdict(self)
