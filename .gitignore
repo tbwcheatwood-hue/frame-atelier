@@ -5,3 +5,5 @@ build/
 *.log
 __pycache__/
 *.pyc
+generated/
+.pytest_cache/

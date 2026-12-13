@@ -1,0 +1,533 @@
+"""Generate / AI Studio dock: image, video, queue and backend settings."""
+
+from __future__ import annotations
+
+import shutil
+import subprocess
+import tempfile
+from pathlib import Path
+
+from PySide6.QtCore import QTimer, Qt, Signal
+from PySide6.QtGui import QPixmap
+from PySide6.QtWidgets import (QCheckBox, QComboBox, QDoubleSpinBox, QFormLayout, QFrame,
+                               QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem,
+                               QPlainTextEdit, QPushButton, QSpinBox, QTabWidget, QVBoxLayout,
+                               QWidget)
+
+from fa.contracts import GenRequest, GenSettings
+from fa.gen import make_backend
+
+
+class VideoPreview(QWidget):
+    """Small dependency-free video scrubber backed by FFmpeg frame extraction."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._dir = None
+        self._frames = []
+        self._index = 0
+        self._pixmap = QPixmap()
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        self.view = QLabel("No video result yet")
+        self.view.setMinimumSize(220, 124)
+        self.view.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.view.setObjectName("viewport")
+        layout.addWidget(self.view)
+        controls = QHBoxLayout()
+        self.play = QPushButton("Play")
+        self.play.clicked.connect(self.toggle)
+        self.scrub = QSliderCompat()
+        self.scrub.valueChanged.connect(self._show)
+        controls.addWidget(self.play)
+        controls.addWidget(self.scrub, 1)
+        layout.addLayout(controls)
+        self.timer = QTimer(self)
+        self.timer.setInterval(125)
+        self.timer.timeout.connect(self._tick)
+        self._path = None
+
+    def load(self, path):
+        self.cleanup()
+        self._path = str(path)
+        suffix = Path(path).suffix.lower()
+        if suffix == ".gif":
+            self._pixmap = QPixmap(str(path))
+            self.view.setPixmap(self._pixmap.scaled(self.view.size(),
+                                                    Qt.AspectRatioMode.KeepAspectRatio,
+                                                    Qt.TransformationMode.SmoothTransformation))
+            self.scrub.setMaximum(1)
+            return
+        ffmpeg = shutil.which("ffmpeg")
+        if not ffmpeg:
+            self.view.setText("FFmpeg is needed to preview this clip")
+            return
+        self._dir = Path(tempfile.mkdtemp(prefix="frame-atelier-preview-"))
+        try:
+            subprocess.run(
+                [ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-i", str(path),
+                 "-vf", "fps=8,scale=440:-2", "-y", str(self._dir / "f_%04d.png")],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
+        except (OSError, subprocess.SubprocessError):
+            pass
+        self._frames = [QPixmap(str(item)) for item in sorted(self._dir.glob("f_*.png"))]
+        if not self._frames:
+            self.view.setText("Could not decode this clip")
+            return
+        self.scrub.setMaximum(len(self._frames) - 1)
+        self._show(0)
+
+    def _show(self, index):
+        if not self._frames:
+            return
+        self._index = max(0, min(len(self._frames) - 1, int(index)))
+        self.view.setPixmap(self._frames[self._index].scaled(
+            self.view.size(), Qt.AspectRatioMode.KeepAspectRatio,
+            Qt.TransformationMode.SmoothTransformation))
+
+    def toggle(self):
+        if not self._frames:
+            return
+        if self.timer.isActive():
+            self.timer.stop()
+            self.play.setText("Play")
+        else:
+            self.timer.start()
+            self.play.setText("Pause")
+
+    def _tick(self):
+        if not self._frames:
+            return
+        self._index = (self._index + 1) % len(self._frames)
+        self.scrub.blockSignals(True)
+        self.scrub.setValue(self._index)
+        self.scrub.blockSignals(False)
+        self._show(self._index)
+
+    def cleanup(self):
+        self.timer.stop()
+        self.play.setText("Play")
+        self._frames = []
+        if self._dir is not None:
+            shutil.rmtree(self._dir, ignore_errors=True)
+            self._dir = None
+
+    def closeEvent(self, event):
+        self.cleanup()
+        super().closeEvent(event)
+
+
+class QSliderCompat(QWidget):
+    """Thin QSlider wrapper so imports stay explicit in this module."""
+
+    valueChanged = Signal(int)
+
+    def __init__(self):
+        super().__init__()
+        from PySide6.QtWidgets import QSlider
+        self._slider = QSlider(Qt.Orientation.Horizontal)
+        self._slider.valueChanged.connect(self.valueChanged.emit)
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(self._slider)
+
+    def setMaximum(self, value):
+        self._slider.setMaximum(int(value))
+
+    def setValue(self, value):
+        self._slider.setValue(int(value))
+
+    def value(self):
+        return self._slider.value()
+
+    def blockSignals(self, value):
+        self._slider.blockSignals(value)
+        return super().blockSignals(value)
+
+
+def _prompt_edit():
+    edit = QPlainTextEdit()
+    edit.setPlaceholderText("Describe the shot…")
+    edit.setMaximumHeight(72)
+    return edit
+
+
+class GenPanel(QFrame):
+    insertRequested = Signal(list, dict)
+    replaceRequested = Signal(list, dict)
+    statusMessage = Signal(str)
+    defaultsChanged = Signal()
+
+    def __init__(self, queue, parent=None):
+        super().__init__(parent)
+        self.queue = queue
+        self.canvas_provider = None
+        self.layer_provider = None
+        self._project = None
+        self._selected_job = None
+        self._loaded_video = None
+        self.setObjectName("panel")
+        layout = QVBoxLayout(self)
+        self.tabs = QTabWidget()
+        layout.addWidget(self.tabs, 1)
+        self.tabs.addTab(self._image_tab(), "Image")
+        self.tabs.addTab(self._video_tab(), "Video")
+        self.tabs.addTab(self._queue_tab(), "Queue/History")
+        self.tabs.addTab(self._settings_tab(), "Backend Settings")
+        actions = QHBoxLayout()
+        self.generate_button = QPushButton("Generate")
+        self.generate_button.setObjectName("primary")
+        self.generate_button.clicked.connect(self.generate)
+        self.insert_button = QPushButton("Insert as Layer")
+        self.insert_button.clicked.connect(lambda: self._emit_result(self.insertRequested))
+        self.replace_button = QPushButton("Replace Layer")
+        self.replace_button.clicked.connect(lambda: self._emit_result(self.replaceRequested))
+        self.free_button = QPushButton("Free VRAM")
+        self.free_button.clicked.connect(self.free_vram)
+        actions.addWidget(self.generate_button)
+        actions.addWidget(self.insert_button)
+        actions.addWidget(self.replace_button)
+        actions.addWidget(self.free_button)
+        layout.addLayout(actions)
+        self.status = QLabel("ComfyUI is optional; generation is local-first.")
+        self.status.setWordWrap(True)
+        self.status.setObjectName("scene")
+        layout.addWidget(self.status)
+        self.timer = QTimer(self)
+        self.timer.setInterval(300)
+        self.timer.timeout.connect(self.refresh_jobs)
+        self.timer.start()
+
+    # -- tabs -----------------------------------------------------------
+
+    def _image_tab(self):
+        page = QWidget()
+        form = QFormLayout(page)
+        self.image_mode = QComboBox()
+        self.image_mode.addItems(["Text to Image (T2I)", "Image to Image (I2I)"])
+        form.addRow("Mode", self.image_mode)
+        self.image_prompt = _prompt_edit()
+        form.addRow("Prompt", self.image_prompt)
+        self.image_negative = _prompt_edit()
+        form.addRow("Negative", self.image_negative)
+        self.image_model = QLineEdit()
+        form.addRow("Model", self.image_model)
+        row = QHBoxLayout()
+        self.image_seed = QSpinBox()
+        self.image_seed.setRange(-1, 2 ** 31 - 1)
+        self.image_seed.setSpecialValueText("Random")
+        self.image_seed.setValue(-1)
+        self.image_steps = QSpinBox()
+        self.image_steps.setRange(1, 150)
+        self.image_steps.setValue(20)
+        row.addWidget(QLabel("Seed"))
+        row.addWidget(self.image_seed)
+        row.addWidget(QLabel("Steps"))
+        row.addWidget(self.image_steps)
+        form.addRow("Sampling", row)
+        row2 = QHBoxLayout()
+        self.image_cfg = QDoubleSpinBox()
+        self.image_cfg.setRange(0, 30)
+        self.image_cfg.setValue(7)
+        self.image_width = QSpinBox()
+        self.image_width.setRange(64, 4096)
+        self.image_width.setValue(1024)
+        self.image_height = QSpinBox()
+        self.image_height.setRange(64, 4096)
+        self.image_height.setValue(1024)
+        self.image_batch = QSpinBox()
+        self.image_batch.setRange(1, 8)
+        row2.addWidget(QLabel("CFG"))
+        row2.addWidget(self.image_cfg)
+        row2.addWidget(QLabel("W"))
+        row2.addWidget(self.image_width)
+        row2.addWidget(QLabel("H"))
+        row2.addWidget(self.image_height)
+        row2.addWidget(QLabel("Batch"))
+        row2.addWidget(self.image_batch)
+        form.addRow("Canvas", row2)
+        self.image_match = QCheckBox("Match Canvas")
+        self.image_init = QComboBox()
+        self.image_init.addItems(["Rendered canvas", "Selected layer"])
+        form.addRow(self.image_match, self.image_init)
+        return page
+
+    def _video_tab(self):
+        page = QWidget()
+        form = QFormLayout(page)
+        self.video_mode = QComboBox()
+        self.video_mode.addItems(["Text to Video (T2V)", "Canvas to Video (I2V)"])
+        form.addRow("Mode", self.video_mode)
+        self.video_prompt = _prompt_edit()
+        form.addRow("Prompt", self.video_prompt)
+        self.video_negative = _prompt_edit()
+        form.addRow("Negative", self.video_negative)
+        self.video_model = QLineEdit()
+        form.addRow("Model", self.video_model)
+        row = QHBoxLayout()
+        self.video_frames = QSpinBox()
+        self.video_frames.setRange(1, 600)
+        self.video_frames.setValue(24)
+        self.video_fps = QSpinBox()
+        self.video_fps.setRange(1, 60)
+        self.video_fps.setValue(8)
+        self.video_motion = QDoubleSpinBox()
+        self.video_motion.setRange(0, 4)
+        self.video_motion.setValue(1)
+        self.video_duration = QDoubleSpinBox()
+        self.video_duration.setRange(0, 60)
+        self.video_duration.setValue(3)
+        self.video_seed = QSpinBox()
+        self.video_seed.setRange(-1, 2 ** 31 - 1)
+        self.video_seed.setSpecialValueText("Random")
+        self.video_seed.setValue(-1)
+        row.addWidget(QLabel("Frames"))
+        row.addWidget(self.video_frames)
+        row.addWidget(QLabel("FPS"))
+        row.addWidget(self.video_fps)
+        row.addWidget(QLabel("Motion"))
+        row.addWidget(self.video_motion)
+        row.addWidget(QLabel("Seed"))
+        row.addWidget(self.video_seed)
+        form.addRow("Clip", row)
+        row2 = QHBoxLayout()
+        self.video_width = QSpinBox()
+        self.video_width.setRange(64, 4096)
+        self.video_width.setValue(768)
+        self.video_height = QSpinBox()
+        self.video_height.setRange(64, 4096)
+        self.video_height.setValue(512)
+        row2.addWidget(QLabel("W"))
+        row2.addWidget(self.video_width)
+        row2.addWidget(QLabel("H"))
+        row2.addWidget(self.video_height)
+        row2.addWidget(QLabel("Duration"))
+        row2.addWidget(self.video_duration)
+        form.addRow("Canvas", row2)
+        self.video_match = QCheckBox("Match Canvas")
+        form.addRow(self.video_match)
+        return page
+
+    def _queue_tab(self):
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        self.jobs_list = QListWidget()
+        self.jobs_list.currentItemChanged.connect(self._select_job)
+        layout.addWidget(self.jobs_list, 1)
+        self.job_status = QLabel("No jobs yet")
+        self.job_status.setWordWrap(True)
+        layout.addWidget(self.job_status)
+        self.job_preview = QLabel("Preview")
+        self.job_preview.setMinimumSize(220, 124)
+        self.job_preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.job_preview.setObjectName("viewport")
+        layout.addWidget(self.job_preview)
+        self.video_preview = VideoPreview()
+        layout.addWidget(self.video_preview)
+        buttons = QHBoxLayout()
+        self.cancel_job = QPushButton("Cancel job")
+        self.cancel_job.clicked.connect(self._cancel_job)
+        self.cancel_all = QPushButton("Cancel all")
+        self.cancel_all.clicked.connect(self.queue.cancel_all)
+        buttons.addWidget(self.cancel_job)
+        buttons.addWidget(self.cancel_all)
+        layout.addLayout(buttons)
+        return page
+
+    def _settings_tab(self):
+        page = QWidget()
+        form = QFormLayout(page)
+        self.backend = QComboBox()
+        self.backend.addItems(["ComfyUI", "diffusers (local)", "HTTP API"])
+        form.addRow("Backend", self.backend)
+        self.host = QLineEdit("127.0.0.1")
+        form.addRow("Host", self.host)
+        self.port = QSpinBox()
+        self.port.setRange(1, 65535)
+        self.port.setValue(8188)
+        form.addRow("Port", self.port)
+        self.http_url = QLineEdit()
+        self.http_url.setPlaceholderText("http://127.0.0.1:8080")
+        form.addRow("HTTP URL", self.http_url)
+        self.workflow = QLineEdit()
+        self.workflow.setPlaceholderText("Blank uses fa/gen/workflows/<mode>.json")
+        form.addRow("Workflow", self.workflow)
+        self.model = QLineEdit()
+        form.addRow("Model", self.model)
+        self.test_button = QPushButton("Test Connection")
+        self.test_button.clicked.connect(self.test_connection)
+        form.addRow(self.test_button)
+        self.backend_status = QLabel("")
+        self.backend_status.setWordWrap(True)
+        form.addRow(self.backend_status)
+        return page
+
+    # -- settings -------------------------------------------------------
+
+    def settings(self) -> GenSettings:
+        names = {"ComfyUI": "comfyui", "diffusers (local)": "diffusers", "HTTP API": "http"}
+        return GenSettings(
+            backend=names.get(self.backend.currentText(), "comfyui"),
+            host=self.host.text().strip() or "127.0.0.1",
+            port=int(self.port.value()),
+            workflow=self.workflow.text().strip(),
+            http_url=self.http_url.text().strip(),
+            model=self.model.text().strip(),
+        )
+
+    def apply_project_defaults(self, project):
+        self._project = project
+        defaults = project.get("generation_defaults") or {}
+        if not isinstance(defaults, dict):
+            return
+        settings = GenSettings.from_dict(defaults)
+        reverse = {"comfyui": "ComfyUI", "diffusers": "diffusers (local)", "http": "HTTP API"}
+        self.backend.setCurrentText(reverse.get(settings.backend, "ComfyUI"))
+        self.host.setText(settings.host or "127.0.0.1")
+        self.port.setValue(int(settings.port or 8188))
+        self.http_url.setText(settings.http_url or "")
+        self.workflow.setText(settings.workflow or "")
+        self.model.setText(settings.model or "")
+
+    def collect_defaults(self):
+        return self.settings().to_dict()
+
+    # -- generation -----------------------------------------------------
+
+    def _mode(self):
+        if self.tabs.currentIndex() == 0:
+            return "i2i" if self.image_mode.currentIndex() == 1 else "t2i"
+        if self.tabs.currentIndex() == 1:
+            return "i2v" if self.video_mode.currentIndex() == 1 else "t2v"
+        return "t2i"
+
+    def _canvas(self, layer_only=False):
+        provider = self.layer_provider if layer_only else self.canvas_provider
+        if provider is None:
+            return None
+        try:
+            return provider()
+        except Exception:
+            return None
+
+    def generate(self):
+        mode = self._mode()
+        settings = self.settings()
+        video = mode in ("t2v", "i2v")
+        request = GenRequest(
+            mode=mode,
+            prompt=(self.video_prompt if video else self.image_prompt).toPlainText().strip(),
+            negative_prompt=(self.video_negative if video else self.image_negative).toPlainText().strip(),
+            model=(self.video_model if video else self.image_model).text().strip(),
+            seed=int(self.video_seed.value()) if video else int(self.image_seed.value()),
+            steps=int(self.image_steps.value()),
+            cfg=float(self.image_cfg.value()),
+            width=int(self.video_width.value()) if video else int(self.image_width.value()),
+            height=int(self.video_height.value()) if video else int(self.image_height.value()),
+            batch=1 if video else int(self.image_batch.value()),
+            frames=int(self.video_frames.value()),
+            fps=int(self.video_fps.value()),
+            motion_strength=float(self.video_motion.value()),
+            duration=float(self.video_duration.value()) if video else None,
+        )
+        if not request.prompt:
+            self.status.setText("Add a prompt before generating.")
+            return
+        match = self.video_match.isChecked() if video else self.image_match.isChecked()
+        if match:
+            canvas = self._canvas()
+            if canvas:
+                _, width, height = canvas
+                request.width, request.height = int(width), int(height)
+        if mode in ("i2i", "i2v"):
+            canvas = self._canvas(layer_only=self.image_init.currentIndex() == 1)
+            if not canvas:
+                self.status.setText("Select a layer or render the canvas before img2img/img2vid.")
+                return
+            data, width, height = canvas
+            request.init_image = data
+            if match:
+                request.width, request.height = int(width), int(height)
+        job = self.queue.submit(request, settings)
+        self._selected_job = job.id
+        self.tabs.setCurrentIndex(2)
+        self.status.setText(f"Queued {mode.upper()} job")
+        self.refresh_jobs()
+
+    def _emit_result(self, signal):
+        job = self.queue.get(self._selected_job) if self._selected_job else None
+        if job is None or not job.results:
+            self.status.setText("Select a finished job with an output first.")
+            return
+        signal.emit(list(job.results), dict(getattr(job, "metadata", {}) or {}))
+
+    def _cancel_job(self):
+        if self._selected_job:
+            self.queue.cancel(self._selected_job)
+
+    def free_vram(self):
+        self.status.setText("Releasing VRAM…")
+        try:
+            self.queue.free_vram()
+            self.status.setText("VRAM cleanup requested.")
+        except Exception as exc:
+            self.status.setText(f"VRAM cleanup failed: {exc}")
+
+    def test_connection(self):
+        settings = self.settings()
+        self.backend_status.setText("Testing…")
+        try:
+            backend = make_backend(settings)
+            ok, message = backend.test_connection()
+            self.backend_status.setText(("Connected: " if ok else "Not connected: ") + message)
+        except Exception as exc:
+            self.backend_status.setText(f"Not connected: {exc}")
+
+    # -- queue polling --------------------------------------------------
+
+    def refresh_jobs(self):
+        jobs = self.queue.jobs()
+        current = self._selected_job or (self.jobs_list.currentItem().data(Qt.ItemDataRole.UserRole)
+                                         if self.jobs_list.currentItem() else None)
+        self.jobs_list.blockSignals(True)
+        self.jobs_list.clear()
+        for job in jobs:
+            item = QListWidgetItem(
+                f"{job.request.mode.upper()} · {job.status} · {int(job.progress * 100)}% · {job.message}")
+            item.setData(Qt.ItemDataRole.UserRole, job.id)
+            self.jobs_list.addItem(item)
+            if job.id == current:
+                self.jobs_list.setCurrentItem(item)
+        self.jobs_list.blockSignals(False)
+        active = [job for job in jobs if job.active]
+        if active:
+            job = active[0]
+            self.status.setText(f"{job.request.mode.upper()} {int(job.progress * 100)}% · {job.message}")
+        job = self.queue.get(current) if current else None
+        if job is not None:
+            self._show_job(job)
+
+    def _select_job(self, *_):
+        item = self.jobs_list.currentItem()
+        self._selected_job = item.data(Qt.ItemDataRole.UserRole) if item else None
+        if self._selected_job:
+            job = self.queue.get(self._selected_job)
+            if job is not None:
+                self._show_job(job)
+
+    def _show_job(self, job):
+        self.job_status.setText(
+            f"{job.request.mode.upper()} · {job.status} · {int(job.progress * 100)}% · {job.message}"
+            + (f"\n{job.error}" if job.error else ""))
+        preview = job.preview or (job.results[0] if job.results else None)
+        if preview and Path(preview).is_file() and Path(preview).suffix.lower() in (".png", ".jpg", ".jpeg", ".webp"):
+            pixmap = QPixmap(str(preview))
+            if not pixmap.isNull():
+                self.job_preview.setPixmap(pixmap.scaled(
+                    self.job_preview.size(), Qt.AspectRatioMode.KeepAspectRatio,
+                    Qt.TransformationMode.SmoothTransformation))
+        video = next((path for path in job.results
+                      if Path(path).suffix.lower() in (".mp4", ".webm", ".gif")), None)
+        if video and video != self._loaded_video:
+            self._loaded_video = video
+            self.video_preview.load(video)

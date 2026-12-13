@@ -1,16 +1,35 @@
 from __future__ import annotations
-import argparse, copy, sys, time, uuid, threading
+
+import argparse
+import copy
+import io
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import uuid
 from pathlib import Path
-from PIL import Image, ImageDraw, ImageOps
-from PySide6.QtCore import Qt, QTimer, Signal, QObject, QThread, QEvent, QPoint, QRect, QSize, QStandardPaths
+
+from PIL import Image, ImageChops, ImageDraw, ImageOps
+from PySide6.QtCore import (QBuffer, QByteArray, QEvent, QIODevice, QObject, QPoint, QRect,
+                            QSize, QStandardPaths, Qt, QThread, QTimer, Signal)
 from PySide6.QtGui import QAction, QColor, QFont, QIcon, QImage, QPainter, QPen, QPixmap, QPolygon
-from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QLabel, QListWidget, QListWidgetItem,
- QPushButton, QToolButton, QFrame, QHBoxLayout, QVBoxLayout, QFormLayout, QSplitter, QSlider, QDoubleSpinBox,
- QLineEdit, QComboBox, QFileDialog, QMessageBox, QInputDialog, QProgressDialog, QSizePolicy)
+from PySide6.QtWidgets import (QApplication, QComboBox, QDialog, QDialogButtonBox, QDockWidget,
+                               QDoubleSpinBox, QFileDialog, QFrame, QHBoxLayout, QInputDialog,
+                               QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow,
+                               QMessageBox, QProgressDialog, QPushButton, QSizePolicy, QSlider,
+                               QSplitter, QToolButton, QVBoxLayout, QWidget)
+
 from fa import __version__
+from fa.contracts import aspect_size, default_effects, normalize_layer, SCHEMA_VERSION
 from fa.demo import ASSETS, make_demo
-from fa.model import load_project, save_project, missing_assets
-from fa.render import Renderer, export_mp4, ExportCancelled
+from fa.gen import GenerationQueue
+from fa.model import (ProjectError, effective_locked, load_project, migrate_project,
+                      missing_assets, package_project, relink_asset, save_project)
+from fa.render import ExportCancelled, RenderQueue, Renderer, export_still, export_video, export_mp4
+from fa.state.session import StudioSession
+from fa.ui import CanvasView, GenPanel, Graph, Inspector, LayersPanel, MaskPad, Timeline, Toolbar
 
 STYLE = """
 QWidget {background:#10191e; color:#e8e5d9; font-family:'DejaVu Sans'; font-size:12px}
@@ -24,398 +43,1276 @@ QLabel#viewport {background:#080e13;border:1px solid #314550}
 QPushButton, QToolButton {background:#1d3039; border:1px solid #3d5661; border-radius:4px; padding:6px 9px}
 QPushButton:hover, QToolButton:hover {border-color:#e4ac54}
 QPushButton:disabled, QToolButton:disabled {color:#829198; border-color:#303d42}
+QPushButton:checked {background:#31444b;color:#ffe0a1;border-color:#e4ac54}
 QPushButton#primary {background:#edbf72;color:#17252a;font-weight:bold;border:none;padding:9px 16px}
 QListWidget {background:#111c22;border:1px solid #2a414c;border-radius:4px}
 QListWidget::item {padding:8px;border-bottom:1px solid #20343e}
 QListWidget::item:selected {background:#31444b;color:#ffe0a1;border-left:3px solid #e4ac54}
-QLineEdit, QDoubleSpinBox, QComboBox {background:#0e1b22;border:1px solid #3a4f5a;border-radius:4px;padding:4px}
+QLineEdit, QDoubleSpinBox, QSpinBox, QComboBox, QPlainTextEdit {background:#0e1b22;border:1px solid #3a4f5a;border-radius:4px;padding:4px}
 QSlider::groove:horizontal {height:5px;background:#324a56;border-radius:2px}
 QSlider::handle:horizontal {background:#efbd6e;width:13px;margin:-4px 0;border-radius:3px}
 QSplitter::handle {background:#15252d}
+QTabWidget::pane {border:1px solid #2e4149;background:#121d23}
+QTabBar::tab {background:#142128;color:#abbcc0;padding:6px 10px;border:1px solid #2e4149}
+QTabBar::tab:selected {background:#31444b;color:#ffe0a1}
+QDockWidget {color:#e8e5d9;titlebar-close-icon:none}
+QCheckBox {color:#c0d5db}
+QProgressBar {border:1px solid #2e4149;background:#0e1b22;text-align:center}
+QProgressBar::chunk {background:#e4ac54}
 """
 
-def label(s, kind="section"):
-    x=QLabel(s); x.setObjectName(kind); return x
 
-def button(text, fn, parent=None):
-    b=QPushButton(text,parent); b.clicked.connect(fn); return b
+_ASPECT_PRESETS = ("16:9", "9:16", "1:1", "4:5")
+_ASPECT_LABELS = ("Landscape 16:9", "Portrait 9:16", "Square 1:1", "Portrait 4:5")
+_PREVIEW_SIZES = {"16:9": (854, 480), "9:16": (408, 724),
+                  "1:1": (620, 620), "4:5": (496, 620)}
+_STILL_LONG_EDGE = {"16:9": 1920, "9:16": 1920, "1:1": 1440, "4:5": 1440}
+_VIDEO_LONG_EDGE = {"16:9": 1920, "9:16": 1920, "1:1": 1080, "4:5": 1080}
 
-class Timeline(QWidget):
-    seek = Signal(int)
-    def __init__(self):
-        super().__init__();self.setMinimumHeight(102);self.count=300;self.frame=0
-        self.rows=[]; self.fps=30; self.setAccessibleName("Frame timeline")
-    def _geometry(self):
-        return 110,max(1,self.width()-128)
-    def mousePressEvent(self,e):
-        if e.button()==Qt.MouseButton.LeftButton: self._seek(e)
-    def mouseMoveEvent(self,e):
-        if e.buttons() & Qt.MouseButton.LeftButton: self._seek(e)
-    def _seek(self,e):
-        left,span=self._geometry()
-        self.seek.emit(max(0,min(self.count-1,round((e.position().x()-left)/span*(self.count-1)))))
-    def paintEvent(self,_):
-        p=QPainter(self);p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        p.fillRect(self.rect(),QColor("#111c22")); left,span=self._geometry()
-        p.setFont(QFont("DejaVu Sans",9))
-        for i in range(6):
-            x=round(left+span*i/5);p.setPen(QColor("#3e5662"));p.drawLine(x,21,x,self.height()-6)
-            p.setPen(QColor("#bfced1"));p.drawText(min(x+4,self.width()-42),15,f"{i/5*self.count/self.fps:0.1f}s")
-        for i,(name,visible,kind) in enumerate(self.rows[:3]):
-            color=("#776347" if kind=="text" else "#38647a") if visible else "#26343b"
-            y=26+i*23
-            p.setPen(QColor("#dee6e7"));p.drawText(12,y+15,p.fontMetrics().elidedText(name,Qt.TextElideMode.ElideRight,left-20))
-            p.setPen(Qt.PenStyle.NoPen);p.setBrush(QColor(color));p.drawRoundedRect(left,y,span,16,3,3)
-        x=round(left+span*self.frame/max(1,self.count-1))
-        p.setPen(QPen(QColor("#ffcf76"),2));p.drawLine(x,19,x,self.height()-3)
-        p.setBrush(QColor("#ffcf76"));p.drawPolygon(QPolygon([QPoint(x-5,19),QPoint(x+5,19),QPoint(x,25)]))
-        p.end()
 
-class Graph(QWidget):
-    def __init__(self):
-        super().__init__();self.setMinimumHeight(149); self.nodes=[]; self.setToolTip("Current layer order, back to front. Use Front / Back to change it.")
-        self.setAccessibleName("Layer compositing order")
-    def paintEvent(self,_):
-        p=QPainter(self);p.setRenderHint(QPainter.RenderHint.Antialiasing);p.fillRect(self.rect(),QColor("#0d171d"))
-        for x in range(10,self.width(),13):
-            for y in range(9,self.height(),13):
-                p.setPen(QColor("#253840"));p.drawPoint(x,y)
-        nodes=self.nodes
-        if not nodes:p.end();return
-        w=self.width(); bw=max(68,min(126,w//2-8))
-        nodes=nodes[-4:]
-        for i,n in enumerate(nodes):
-            y=12+i*29
-            p.setPen(QPen(QColor("#4f8c96"),1.2));p.drawLine(10+bw,y+10,w-69,61)
-            p.setBrush(QColor("#1b3039"));p.setPen(QColor("#53727d"));p.drawRoundedRect(10,y,bw,22,5,5)
-            p.setPen(QColor("#eeeee3"));p.drawText(QRect(15,y,bw-9,22),Qt.AlignmentFlag.AlignVCenter,
-                                                     p.fontMetrics().elidedText(n,Qt.TextElideMode.ElideRight,bw-9))
-        p.setBrush(QColor("#684e2a"));p.setPen(QColor("#eab967"));p.drawRoundedRect(w-70,49,62,25,5,5)
-        p.setPen(QColor("#ffebc9"));p.drawText(QRect(w-70,49,62,25),Qt.AlignmentFlag.AlignCenter,"Output")
-        p.end()
+def label(text, kind="section"):
+    widget = QLabel(text)
+    widget.setObjectName(kind)
+    return widget
 
-class MaskPad(QWidget):
-    """Manual polygon selection, drawn on an immutable local source."""
-    def __init__(self,img):
-        super().__init__();self.img=img; self.points=[]
-        self.setMinimumSize(640,370);self.setAccessibleName("Click polygon vertices")
-    def bounds(self):
-        sz=self.img.size().scaled(self.size(),Qt.AspectRatioMode.KeepAspectRatio)
-        return QRect((self.width()-sz.width())//2,(self.height()-sz.height())//2,sz.width(),sz.height())
-    def mousePressEvent(self,e):
-        if e.button()!=Qt.MouseButton.LeftButton:return
-        q=e.position().toPoint()
-        if self.bounds().contains(q): self.points.append(q);self.update()
-    def paintEvent(self,_):
-        p=QPainter(self);p.fillRect(self.rect(),QColor("#090f14"));p.drawPixmap(self.bounds(),self.img)
-        p.setPen(QPen(QColor("#ffcc63"),2))
-        if len(self.points)>1: p.drawPolyline(QPolygon(self.points))
-        for point in self.points:p.drawEllipse(point,3,3)
-        p.end()
+
+def button(text, handler, parent=None):
+    widget = QPushButton(text, parent)
+    widget.clicked.connect(handler)
+    return widget
+
+
+class PreviewBridge(QObject):
+    ready = Signal(object, object)
+
 
 class ExportJob(QObject):
-    progress=Signal(int); finished=Signal(str); failed=Signal(str)
-    def __init__(self,project,path,size,backend):
-        super().__init__();self.project=project;self.path=path;self.size=size;self.backend=backend;self.cancel=threading.Event()
+    progress = Signal(int)
+    finished = Signal(str)
+    failed = Signal(str)
+
+    def __init__(self, project, path, size, backend):
+        super().__init__()
+        self.project = project
+        self.path = path
+        self.size = size
+        self.backend = backend
+        self.cancel = __import__("threading").Event()
+
     def run(self):
         try:
-            export_mp4(self.project,self.path,*self.size,progress=lambda f:self.progress.emit(int(f*100)),cancel=self.cancel,backend=self.backend)
-        except ExportCancelled: self.failed.emit("Export canceled.")
-        except Exception as e: self.failed.emit(str(e))
-        else: self.finished.emit(self.path)
+            export_video(self.project, self.path, *self.size,
+                         progress=lambda value: self.progress.emit(int(value * 100)),
+                         cancel=self.cancel, backend=self.backend)
+        except ExportCancelled:
+            self.failed.emit("Export canceled.")
+        except Exception as exc:  # reported to the UI thread
+            self.failed.emit(str(exc))
+        else:
+            self.finished.emit(self.path)
+
+
+class StillExportJob(QObject):
+    """Render one high-resolution still on a worker thread."""
+    finished = Signal(str)
+    failed = Signal(str)
+
+    def __init__(self, project, path, size, backend, time_seconds):
+        super().__init__()
+        self.project = project
+        self.path = path
+        self.size = size
+        self.backend = backend
+        self.time_seconds = time_seconds
+        self.cancel = threading.Event()
+
+    def run(self):
+        try:
+            export_still(self.project, self.path, *self.size,
+                         time_seconds=self.time_seconds, supersample=2,
+                         backend=self.backend, cancel=self.cancel)
+        except ExportCancelled:
+            self.failed.emit("Export canceled.")
+        except Exception as exc:  # reported to the UI thread
+            self.failed.emit(str(exc))
+        else:
+            self.finished.emit(self.path)
+
 
 class Studio(QMainWindow):
     def __init__(self, backend="auto"):
-        super().__init__();self.backend=backend;self.project=make_demo();self.path=None
-        self.history=[];self.redo_history=[];self.dirty=False;self.saving=False;self.updating=False
-        self.renderer=Renderer(backend);self.t0=0.;self.base_frame=0
-        self.timer=QTimer(self);self.timer.setInterval(33);self.timer.timeout.connect(self.tick)
-        self.thread=None; self.progress=None; self.active_layer=None; self.current_pixmap=None
-        self.resize(1350,850);self.setMinimumSize(900,600)
-        core=QWidget();main=QVBoxLayout(core);main.setContentsMargins(11,9,11,7);main.setSpacing(9)
-        hero=QHBoxLayout();hero.addWidget(label("FRAME ATELIER","brand"));hero.addSpacing(15)
-        self.scene=label("","scene");hero.addWidget(self.scene);hero.addStretch(1)
-        self.backend_tag=label(self.renderer.backend_name,"scene");hero.addWidget(self.backend_tag)
-        delivery=button("Export MP4",self.export);delivery.setObjectName("primary");hero.addWidget(delivery);main.addLayout(hero)
-        tools=QHBoxLayout()
-        for l,f in [("New",self.new),("Open",self.open),("Save",self.save),("Import Still",self.import_image),("Add Title",self.add_title),
-                    ("Mask Polygon",self.cutout),("Snapshot PNG",self.snapshot)]:
-            tools.addWidget(button(l,f))
-        tools.addStretch(1);main.addLayout(tools)
-        splitter=QSplitter();main.addWidget(splitter,1)
-        left=QFrame();left.setObjectName("panel");lv=QVBoxLayout(left);lv.addWidget(label("SHOT LAYERS · FRONT TO BACK"))
-        self.layers=QListWidget();self.layers.setAccessibleName("Shot layers");lv.addWidget(self.layers,1)
-        self.layers.currentItemChanged.connect(lambda *_: self.inspect());self.layers.itemChanged.connect(self.toggle_layer)
-        moves=QHBoxLayout()
-        moves.addWidget(button("Front",lambda:self.move_layer(1)));moves.addWidget(button("Back",lambda:self.move_layer(-1)))
-        moves.addWidget(button("Remove",self.remove_layer));lv.addLayout(moves);splitter.addWidget(left)
-        center=QWidget();cv=QVBoxLayout(center);cv.setContentsMargins(1,0,1,0)
-        self.viewport=QLabel();self.viewport.setObjectName("viewport");self.viewport.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.viewport.setMinimumSize(430,260); self.viewport.setSizePolicy(QSizePolicy.Policy.Ignored,QSizePolicy.Policy.Ignored); self.viewport.setAccessibleName("Rendered shot preview"); self.viewport.installEventFilter(self);cv.addWidget(self.viewport,1)
-        control=QHBoxLayout();self.play_btn=button("Play",self.toggle_play);control.addWidget(self.play_btn);control.addWidget(button("Restart",self.restart))
-        self.scrub=QSlider(Qt.Orientation.Horizontal);self.scrub.setAccessibleName("Frame scrubber");self.scrub.valueChanged.connect(self.frame_change);control.addWidget(self.scrub,1)
-        self.aspect=QComboBox();self.aspect.setAccessibleName("Stage aspect");self.aspect.addItems(["Landscape","Portrait"]);self.aspect.currentIndexChanged.connect(lambda _:self.render());control.addWidget(self.aspect)
-        self.tc=label("","scene");control.addWidget(self.tc);cv.addLayout(control);splitter.addWidget(center)
-        right=QFrame();right.setObjectName("panel");rv=QVBoxLayout(right);rv.addWidget(label("LAYER INSPECTOR"))
-        self.props=QWidget(); form=QFormLayout(self.props)
-        self.name=QLineEdit();self.name.setMaxLength(100);self.name.editingFinished.connect(self.apply_props);form.addRow("Name",self.name)
-        self.txt=QLineEdit();self.txt.setMaxLength(180);self.txt.editingFinished.connect(self.apply_props);form.addRow("Title",self.txt)
-        self.spins={}
-        for prop,name,lo,hi,step in [("opacity","Opacity",0,1,.05),("depth","Depth",0,1,.05),("x","X offset",-2,2,.02),("y","Y offset",-2,2,.02),("scale","Scale",.05,4,.05)]:
-            s=QDoubleSpinBox();s.setDecimals(3);s.setRange(lo,hi);s.setSingleStep(step);s.setKeyboardTracking(False)
-            s.valueChanged.connect(self.apply_props); self.spins[prop]=s;form.addRow(name,s)
-        rv.addWidget(self.props);rv.addWidget(label("SHOT CAMERA"))
-        cam=QHBoxLayout();cam.addWidget(QLabel("Drift"));self.camera=QDoubleSpinBox();self.camera.setRange(0,2);self.camera.setSingleStep(.1);self.camera.setKeyboardTracking(False)
-        self.camera.valueChanged.connect(self.change_camera);cam.addWidget(self.camera);rv.addLayout(cam)
-        rv.addWidget(label("COMPOSITING ORDER"));self.graph=Graph();rv.addWidget(self.graph);rv.addStretch(1);splitter.addWidget(right)
-        splitter.setSizes([235,810,245]);splitter.setStretchFactor(1,1)
-        self.timeline=Timeline();self.timeline.seek.connect(self.scrub.setValue);main.addWidget(self.timeline)
-        self.setCentralWidget(core); self.statusBar().showMessage("Offline workspace · No model required")
-        self._menus();self.refresh()
+        super().__init__()
+        self.backend = backend
+        self.session = StudioSession(make_demo())
+        self.project = self.session.project
+        self.history = self.session.history
+        self.autosave = self.session.autosave
+        self._pending = None
+        self._pending_label = "edit"
+        self.saving = False
+        self.updating = False
+        self.renderer = Renderer(backend)
+        self.t0 = 0.0
+        self.base_frame = 0
+        self.timer = QTimer(self)
+        self.timer.setInterval(33)
+        self.timer.timeout.connect(self.tick)
+        self.thread = None
+        self.progress = None
+        self.still_thread = None
+        self.still_job = None
+        self.still_progress = None
+        self.active_layer = None
+        self.current_pixmap = None
+        self._auto_fit = True
+        self._preview_generation = 0
+        self.preview_queue = None
+        self.preview_bridge = PreviewBridge()
+        self.preview_bridge.ready.connect(self._preview_ready)
+        self.autosave_timer = QTimer(self)
+        self.autosave_timer.setInterval(10_000)
+        self.autosave_timer.timeout.connect(self._autosave_tick)
+        self.autosave_timer.start()
+        self.gen_queue = GenerationQueue(output_dir=self._generated_dir(),
+                                         on_change=self._gen_changed)
+        self._gen_dirty = False
+
+        self.resize(1380, 900)
+        self.setMinimumSize(960, 640)
+        self.setWindowTitle("Frame Atelier")
+        self.setAcceptDrops(True)
+
+        core = QWidget()
+        main = QVBoxLayout(core)
+        main.setContentsMargins(11, 9, 11, 7)
+        main.setSpacing(9)
+        hero = QHBoxLayout()
+        hero.addWidget(label("FRAME ATELIER", "brand"))
+        hero.addSpacing(15)
+        self.scene = label("", "scene")
+        hero.addWidget(self.scene)
+        hero.addStretch(1)
+        self.backend_tag = label(self.renderer.backend_name, "scene")
+        hero.addWidget(self.backend_tag)
+        delivery = button("Export", self.export)
+        delivery.setObjectName("primary")
+        hero.addWidget(delivery)
+        main.addLayout(hero)
+
+        self.toolbar = Toolbar()
+        self.toolbar.newClicked.connect(self.new)
+        self.toolbar.openClicked.connect(self.open)
+        self.toolbar.saveClicked.connect(self.save)
+        self.toolbar.importClicked.connect(self.import_image)
+        self.toolbar.titleClicked.connect(self.add_title)
+        self.toolbar.maskClicked.connect(self.cutout)
+        self.toolbar.snapshotClicked.connect(self.snapshot)
+        self.toolbar.exportClicked.connect(self.export)
+        self.toolbar.packageClicked.connect(self.package)
+        self.toolbar.relinkClicked.connect(self.relink)
+        self.toolbar.undoClicked.connect(self.undo)
+        self.toolbar.redoClicked.connect(self.redo)
+        self.toolbar.fitClicked.connect(self.fit_view)
+        self.toolbar.zoom100Clicked.connect(self.zoom_100)
+        self.toolbar.shortcutsClicked.connect(self.show_shortcuts)
+        self.toolbar.generateToggled.connect(self._toggle_generate)
+        self.toolbar.guideToggled.connect(self._toggle_guide)
+        main.addWidget(self.toolbar)
+
+        splitter = QSplitter()
+        main.addWidget(splitter, 1)
+
+        self.layers_panel = LayersPanel()
+        self.layers = self.layers_panel.list
+        splitter.addWidget(self.layers_panel)
+
+        center = QWidget()
+        cv = QVBoxLayout(center)
+        cv.setContentsMargins(1, 0, 1, 0)
+        self.viewport = CanvasView()
+        self.viewport.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
+        self.viewport.layerDragStarted.connect(self._begin_canvas_edit)
+        self.viewport.layerDragged.connect(self._drag_layer)
+        self.viewport.layerScaled.connect(self._scale_layer)
+        self.viewport.layerRotated.connect(self._rotate_layer)
+        self.viewport.layerSelected.connect(self._select_layer)
+        self.viewport.editFinished.connect(self._finish_canvas_edit)
+        self.viewport.filesDropped.connect(self.import_files)
+        self.viewport.zoomChanged.connect(lambda value: self.toolbar.set_zoom_text(f"{value:.0f}%"))
+        cv.addWidget(self.viewport, 1)
+        control = QHBoxLayout()
+        self.play_btn = button("Play", self.toggle_play)
+        control.addWidget(self.play_btn)
+        control.addWidget(button("Restart", self.restart))
+        self.scrub = QSlider(Qt.Orientation.Horizontal)
+        self.scrub.setAccessibleName("Frame scrubber")
+        self.scrub.valueChanged.connect(self.frame_change)
+        control.addWidget(self.scrub, 1)
+        self.aspect = QComboBox()
+        self.aspect.setAccessibleName("Stage aspect")
+        self.aspect.addItems(list(_ASPECT_LABELS))
+        self.aspect.currentIndexChanged.connect(lambda _: self._aspect_changed())
+        control.addWidget(self.aspect)
+        self.tc = label("", "scene")
+        control.addWidget(self.tc)
+        cv.addLayout(control)
+        splitter.addWidget(center)
+
+        right = QWidget()
+        rv = QVBoxLayout(right)
+        rv.setContentsMargins(0, 0, 0, 0)
+        self.inspector = Inspector()
+        rv.addWidget(self.inspector)
+        rv.addWidget(label("SHOT CAMERA"))
+        cam = QHBoxLayout()
+        cam.addWidget(QLabel("Drift"))
+        self.camera = QDoubleSpinBox()
+        self.camera.setRange(0, 2)
+        self.camera.setSingleStep(.1)
+        self.camera.setKeyboardTracking(False)
+        self.camera.valueChanged.connect(self.change_camera)
+        cam.addWidget(self.camera)
+        rv.addLayout(cam)
+        rv.addWidget(label("COMPOSITING ORDER"))
+        self.graph = Graph()
+        rv.addWidget(self.graph)
+        rv.addStretch(1)
+        splitter.addWidget(right)
+        splitter.setSizes([250, 820, 300])
+        splitter.setStretchFactor(1, 1)
+
+        self.timeline = Timeline()
+        self.timeline.seek.connect(self.scrub.setValue)
+        main.addWidget(self.timeline)
+        self.setCentralWidget(core)
+        self.statusBar().showMessage("Offline workspace · No model required")
+
+        # Compatibility aliases used by scripts and older callers.
+        self.props = self.inspector.body
+        self.name = self.inspector.name
+        self.txt = self.inspector.txt
+        self.spins = self.inspector.spins
+
+        self.gen_panel = GenPanel(self.gen_queue)
+        self.gen_panel.canvas_provider = self._canvas_png
+        self.gen_panel.layer_provider = self._layer_png
+        self.gen_panel.insertRequested.connect(self.insert_generated)
+        self.gen_panel.replaceRequested.connect(self.replace_generated)
+        self.gen_panel.statusMessage.connect(self.statusBar().showMessage)
+        self.gen_dock = QDockWidget("Generate / AI Studio", self)
+        self.gen_dock.setObjectName("genDock")
+        self.gen_dock.setWidget(self.gen_panel)
+        self.gen_dock.setAllowedAreas(Qt.DockWidgetArea.LeftDockWidgetArea | Qt.DockWidgetArea.RightDockWidgetArea)
+        self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.gen_dock)
+        self.gen_dock.hide()
+
+        self.layers_panel.selectionChanged.connect(self.inspect)
+        self.layers_panel.visibilityToggled.connect(self.toggle_visibility)
+        self.layers_panel.moveRequested.connect(self.move_layer)
+        self.layers_panel.removeRequested.connect(self.remove_layer)
+        self.layers_panel.groupRequested.connect(self.change_group)
+        self.layers_panel.lockToggled.connect(self.set_lock)
+        self.layers_panel.soloToggled.connect(self.set_solo)
+        self.layers_panel.relinkRequested.connect(self.relink)
+        self.layers_panel.reordered.connect(self.reorder_layer)
+        self.layers_panel.importRequested.connect(self.import_image)
+        self.inspector.changed.connect(self.apply_props)
+        self.inspector.lockToggled.connect(self.set_lock)
+        self.inspector.soloToggled.connect(self.set_solo)
+
+        self._menus()
+        self.refresh()
+
+    # -- session mirrors ------------------------------------------------
+
+    @property
+    def path(self):
+        return str(self.session.path) if self.session.path else None
+
+    @path.setter
+    def path(self, value):
+        self.session.path = Path(value).expanduser() if value else None
+
+    @property
+    def dirty(self):
+        return self.session.dirty
+
+    @dirty.setter
+    def dirty(self, value):
+        self.session.dirty = bool(value)
+
+    # -- actions --------------------------------------------------------
+
+    def _generated_dir(self):
+        base = Path(self.path).parent if self.path else Path.cwd()
+        target = base / "generated"
+        try:
+            target.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+        return target
 
     def _menus(self):
-        def action(menu,name,key,handler):
-            a=QAction(name,self);a.setShortcut(key);a.triggered.connect(handler);menu.addAction(a)
-        file=self.menuBar().addMenu("&File")
-        for n,k,f in [("New shot","Ctrl+N",self.new),("Open project","Ctrl+O",self.open),("Save","Ctrl+S",self.save),
-                      ("Save as","Ctrl+Shift+S",self.save_as),("Load Stormglass Station","Ctrl+D",self.reset_demo),
-                      ("Relink selected image","Ctrl+L",self.relink),("Export video","Ctrl+E",self.export)]:
-            action(file,n,k,f)
-        edit=self.menuBar().addMenu("&Edit")
-        for n,k,f in [("Undo","Ctrl+Z",self.undo),("Redo","Ctrl+Shift+Z",self.redo),("Play/Pause","Space",self.toggle_play)]:
-            action(edit,n,k,f)
-    def remember(self):
-        self.history.append(copy.deepcopy(self.project));self.history=self.history[-40:];self.redo_history.clear();self.mark_dirty()
+        def action(menu, name, key, handler):
+            item = QAction(name, self)
+            if key:
+                item.setShortcut(key)
+            item.triggered.connect(handler)
+            menu.addAction(item)
+            return item
+
+        file_menu = self.menuBar().addMenu("&File")
+        for name, key, handler in (
+                ("New shot", "Ctrl+N", self.new),
+                ("Open project", "Ctrl+O", self.open),
+                ("Save", "Ctrl+S", self.save),
+                ("Save as", "Ctrl+Alt+S", self.save_as),
+                ("Open Stormglass Station", "Ctrl+D", self.reset_demo),
+                ("Recover autosave", None, self.recover_autosave),
+                ("Relink selected asset", "Ctrl+L", self.relink),
+                ("Package Project", "Ctrl+P", self.package),
+                ("Export video", "Ctrl+E", self.export),
+                ("Save still", "Ctrl+Shift+S", self.snapshot)):
+            action(file_menu, name, key, handler)
+        edit_menu = self.menuBar().addMenu("&Edit")
+        for name, key, handler in (("Undo", "Ctrl+Z", self.undo),
+                                   ("Redo", "Ctrl+Shift+Z", self.redo),
+                                   ("Play/Pause", "Ctrl+Space", self.toggle_play)):
+            action(edit_menu, name, key, handler)
+        view_menu = self.menuBar().addMenu("&View")
+        action(view_menu, "Fit to view", "Ctrl+0", self.fit_view)
+        action(view_menu, "Zoom 100%", "Ctrl+1", self.zoom_100)
+        for name, key in (("Rule of thirds", "thirds"), ("Center crosshair", "center"),
+                          ("Safe margins", "safe")):
+            item = QAction(name, self)
+            item.setCheckable(True)
+            item.toggled.connect(lambda value, guide=key: self._toggle_guide(guide, value))
+            view_menu.addAction(item)
+        action(view_menu, "Show Generate studio", "Ctrl+G", self._show_generate)
+        gen_menu = self.menuBar().addMenu("&Generate")
+        action(gen_menu, "Free VRAM", None, self.free_vram)
+        action(gen_menu, "Insert selected result", None, self._insert_selected_result)
+        help_menu = self.menuBar().addMenu("&Help")
+        action(help_menu, "Keyboard shortcuts", "F1", self.show_shortcuts)
+
+    def remember(self, label="edit"):
+        """Mark the start of one undoable edit on the shared session stack."""
+        self._commit_pending()
+        self._pending = copy.deepcopy(self.project)
+        self._pending_label = label
+        self.mark_dirty()
+
+    def _commit_pending(self, label=None):
+        if self._pending is None:
+            return
+        before, after = self._pending, self.project
+        if before != after:
+            self.history.push(before, copy.deepcopy(after), label or self._pending_label)
+        self._pending = None
+        self.session.project = self.project
+        self.session.dirty = True
+
     def mark_dirty(self):
-        self.dirty=True;self.update_name()
+        self.session.dirty = True
+        self.update_name()
+
     def update_name(self):
-        s=self.project["title"]+("  •" if self.dirty else "")
-        self.scene.setText(s);self.setWindowTitle("Frame Atelier — "+s)
+        text = self.project["title"] + ("  •" if self.dirty else "")
+        self.scene.setText(text)
+        self.setWindowTitle("Frame Atelier — " + text)
+
     def active(self):
-        return next((l for l in self.project["layers"] if l["id"]==self.active_layer),None)
+        return next((layer for layer in self.project["layers"] if layer["id"] == self.active_layer), None)
+
     def confirm(self):
-        if not self.dirty:return True
-        a=QMessageBox.question(self,"Unsaved changes","Save this shot before leaving it?",
-           QMessageBox.StandardButton.Save|QMessageBox.StandardButton.Discard|QMessageBox.StandardButton.Cancel)
-        if a==QMessageBox.StandardButton.Save:return self.save()
-        return a==QMessageBox.StandardButton.Discard
-    def load(self,p,path=None):
-        self.pause();self.project=p;self.path=path;self.history.clear();self.redo_history.clear()
-        self.dirty=False;self.active_layer=None;self.scrub.setValue(0);self.refresh()
-        if missing_assets(p):self.statusBar().showMessage("Some images are missing. Select a layer and use File → Relink.",9000)
+        if not self.dirty:
+            return True
+        answer = QMessageBox.question(
+            self, "Unsaved changes", "Save this shot before leaving it?",
+            QMessageBox.StandardButton.Save | QMessageBox.StandardButton.Discard
+            | QMessageBox.StandardButton.Cancel)
+        if answer == QMessageBox.StandardButton.Save:
+            return self.save()
+        return answer == QMessageBox.StandardButton.Discard
+
+    # -- project --------------------------------------------------------
+
+    def load(self, project, path=None):
+        self.pause()
+        self._pending = None
+        self.session.set_project(migrate_project(project), path=path)
+        self.project = self.session.project
+        self.active_layer = None
+        self.scrub.setValue(0)
+        self._auto_fit = True
+        try:
+            self.gen_queue.output_dir = self._generated_dir()
+        except OSError:
+            pass
+        self.gen_panel.apply_project_defaults(self.project)
+        self.autosave.discard(self.path)
+        self.refresh()
+        if missing_assets(self.project):
+            self.statusBar().showMessage(
+                "Some assets are missing. Select a layer and use File → Relink asset.", 9000)
+
     def refresh(self):
-        self.updating=True;self.layers.clear();self.update_name()
-        if not self.active() and self.project["layers"]: self.active_layer=self.project["layers"][-1]["id"]
-        for l in reversed(self.project["layers"]):
-            item=QListWidgetItem(l["name"]);item.setData(Qt.ItemDataRole.UserRole,l["id"])
-            item.setFlags(item.flags()|Qt.ItemFlag.ItemIsUserCheckable)
-            item.setCheckState(Qt.CheckState.Checked if l["visible"] else Qt.CheckState.Unchecked)
-            self.layers.addItem(item)
-            if l["id"]==self.active_layer:self.layers.setCurrentItem(item)
-        self.camera.setValue(self.project["camera"])
-        self.scrub.setMaximum(max(0,round(min(600,self.project["duration"])*self.project["fps"])-1))
-        self.timeline.count=self.scrub.maximum()+1
-        self.updating=False;self.inspect();self.render()
+        self._commit_pending()
+        self.updating = True
+        if not self.active() and self.project["layers"]:
+            self.active_layer = self.project["layers"][-1]["id"]
+        self.layers_panel.populate(self.project, self.active_layer)
+        self.layers_panel.set_active(self.active_layer)
+        self.camera.setValue(float(self.project.get("camera", 0)))
+        self.scrub.setMaximum(max(0, round(min(600, self.project["duration"]) * self.project["fps"]) - 1))
+        self.timeline.count = self.scrub.maximum() + 1
+        self.updating = False
+        self.update_name()
+        self.inspect()
+        self.render()
+
     def inspect(self):
-        if self.updating:return
-        item=self.layers.currentItem();self.active_layer=item.data(Qt.ItemDataRole.UserRole) if item else None
-        l=self.active();self.props.setEnabled(l is not None)
-        if not l:return
-        self.updating=True;self.name.setText(l["name"]);self.txt.setText(l.get("text",""));self.txt.setEnabled(l["kind"]=="text")
-        for k,v in self.spins.items():v.setValue(l[k])
-        self.updating=False
+        if self.updating:
+            return
+        self.active_layer = self.layers_panel.current_id()
+        layer = self.active()
+        self.inspector.set_layer(layer)
+        self.viewport.set_project(self.project, self.active_layer)
+        if layer is not None and layer.get("locked"):
+            self.statusBar().showMessage("Layer is locked; unlock it to edit.", 4000)
+
     def apply_props(self):
-        if self.updating or not (l:=self.active()):return
-        data={"name":self.name.text().strip() or l["name"], **{k:s.value() for k,s in self.spins.items()}}
-        if l["kind"]=="text":data["text"]=self.txt.text()
-        if all(l[k]==v for k,v in data.items()):return
-        self.remember();l.update(data);self.layers.currentItem().setText(l["name"]);self.render()
-    def toggle_layer(self,item):
-        if self.updating:return
-        l=next((i for i in self.project["layers"] if i["id"]==item.data(Qt.ItemDataRole.UserRole)),None)
-        if not l:return
-        v=item.checkState()==Qt.CheckState.Checked
-        if v!=l["visible"]:self.remember();l["visible"]=v;self.render()
-    def change_camera(self,val):
-        if not self.updating and self.project["camera"]!=val:self.remember();self.project["camera"]=val;self.render()
+        if self.updating or (layer := self.active()) is None:
+            return
+        if effective_locked(self.project, layer):
+            self.statusBar().showMessage("Layer is locked; unlock it to edit.", 4000)
+            self.inspect()
+            return
+        values = self.inspector.values()
+        values["name"] = values["name"] or layer["name"]
+        if all(layer.get(key) == value for key, value in values.items()):
+            return
+        self.remember("Edit layer")
+        layer.update(values)
+        item = self.layers.currentItem()
+        if item is not None:
+            item.setText(layer["name"])
+        self._commit_pending()
+        self.render()
+
+    def toggle_visibility(self, layer_id, visible):
+        layer = next((item for item in self.project["layers"] if item["id"] == layer_id), None)
+        if layer is None or bool(layer.get("visible")) == bool(visible):
+            return
+        self.remember("Toggle visibility")
+        layer["visible"] = bool(visible)
+        self._commit_pending()
+        self.render()
+
+    def toggle_layer(self, item):
+        if self.updating:
+            return
+        self.toggle_visibility(item.data(Qt.ItemDataRole.UserRole),
+                               item.checkState() == Qt.CheckState.Checked)
+
+    def change_camera(self, value):
+        if not self.updating and self.project["camera"] != value:
+            self.remember("Camera drift")
+            self.project["camera"] = value
+            self._commit_pending()
+            self.render()
+
+    def set_lock(self, *args):
+        value = bool(args[-1])
+        if self.updating or (layer := self.active()) is None:
+            return
+        if bool(layer.get("locked")) != value:
+            self.remember()
+            layer["locked"] = value
+            self.refresh()
+
+    def set_solo(self, *args):
+        value = bool(args[-1])
+        if self.updating or (layer := self.active()) is None:
+            return
+        if bool(layer.get("solo")) != value:
+            self.remember()
+            layer["solo"] = value
+            self.refresh()
+
+    def _aspect_changed(self):
+        self._auto_fit = True
+        self.render()
+
+    def _preset(self):
+        index = self.aspect.currentIndex()
+        return _ASPECT_PRESETS[index] if 0 <= index < len(_ASPECT_PRESETS) else "16:9"
+
+    def _preview_size(self):
+        return _PREVIEW_SIZES[self._preset()]
+
+    def _still_size(self):
+        preset = self._preset()
+        return aspect_size(preset, _STILL_LONG_EDGE[preset])
+
+    def _video_size(self):
+        preset = self._preset()
+        return aspect_size(preset, _VIDEO_LONG_EDGE[preset])
+
     def undo(self):
-        if self.history:self.redo_history.append(self.project);self.project=self.history.pop();self.mark_dirty();self.refresh()
+        self._commit_pending()
+        state = self.history.undo()
+        if state is None:
+            return
+        self.project = state
+        self.session.project = self.project
+        self.session.dirty = True
+        self.update_name()
+        self.refresh()
+
     def redo(self):
-        if self.redo_history:self.history.append(self.project);self.project=self.redo_history.pop();self.mark_dirty();self.refresh()
+        self._commit_pending()
+        state = self.history.redo()
+        if state is None:
+            return
+        self.project = state
+        self.session.project = self.project
+        self.session.dirty = True
+        self.update_name()
+        self.refresh()
+
     def new(self):
-        if self.confirm():self.load(dict(version=1,title="Untitled Shot",duration=10,fps=30,camera=.6,layers=[]))
+        if self.confirm():
+            self.load(dict(version=1, schema_version=SCHEMA_VERSION, title="Untitled Shot",
+                           duration=10, fps=30, camera=.6, layers=[]))
+
     def reset_demo(self):
-        if self.confirm():self.load(make_demo())
+        if self.confirm():
+            self.load(make_demo())
+
     def open(self):
         self.pause()
-        if not self.confirm():return
-        f,_=QFileDialog.getOpenFileName(self,"Open Frame Atelier project","","Frame Atelier (*.frame.json);;JSON (*.json)")
-        if f:
-            try:
-                p=load_project(f);self.load(p,f)
-            except (ValueError,OSError) as e:self.err(e)
+        if not self.confirm():
+            return
+        filename, _ = QFileDialog.getOpenFileName(
+            self, "Open Frame Atelier project", "", "Frame Atelier (*.frame.json);;JSON (*.json)")
+        if not filename:
+            return
+        try:
+            project = load_project(filename, migrate=True)
+            if self._offer_recovery(filename):
+                return
+            self.load(project, filename)
+        except (ValueError, OSError) as exc:
+            self.err(exc)
+
+    def _offer_recovery(self, filename):
+        try:
+            target = self.autosave.path_for(filename)
+            if target.is_file() and target.stat().st_mtime > Path(filename).stat().st_mtime:
+                answer = QMessageBox.question(
+                    self, "Recover autosave", "A newer autosave was found. Restore it?",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
+                if answer == QMessageBox.StandardButton.Yes:
+                    project = self.autosave.load(filename)
+                    if project is not None:
+                        self.load(project, filename)
+                        self.dirty = True
+                        self.update_name()
+                        return True
+        except OSError:
+            pass
+        return False
+
+    def recover_autosave(self):
+        target = self.autosave.path_for(self.path)
+        if not target.is_file():
+            root = Path.home() / ".local" / "share" / "frame-atelier" / "autosave"
+            candidates = sorted(root.glob("*.frame.json"), key=lambda item: item.stat().st_mtime,
+                                reverse=True) if root.is_dir() else []
+            target = candidates[0] if candidates else None
+        if target is None:
+            self.statusBar().showMessage("No autosave found.", 5000)
+            return
+        try:
+            project = load_project(target, migrate=True)
+        except (OSError, ValueError) as exc:
+            self.err(exc)
+            return
+        self.load(project, self.path)
+        self.dirty = True
+        self.update_name()
+        self.statusBar().showMessage(f"Recovered {target.name}", 6000)
+
     def save(self):
-        if not self.path:return self.save_as()
-        try:save_project(self.project,self.path)
-        except (ValueError,OSError) as e:self.err(e);return False
-        self.dirty=False;self.update_name();self.statusBar().showMessage("Project saved",4000);return True
+        if not self.path:
+            return self.save_as()
+        self._commit_pending()
+        self.saving = True
+        try:
+            self.project["generation_defaults"] = self.gen_panel.collect_defaults()
+            save_project(self.project, self.path)
+        except (ValueError, OSError) as exc:
+            self.err(exc)
+            return False
+        finally:
+            self.saving = False
+        self.session.project = self.project
+        self.session.mark_saved(self.path)
+        try:
+            self.gen_queue.output_dir = self._generated_dir()
+        except OSError:
+            pass
+        self.update_name()
+        self.statusBar().showMessage("Project saved", 4000)
+        return True
+
     def save_as(self):
-        f,_=QFileDialog.getSaveFileName(self,"Save project",self.path or "Stormglass.frame.json","Frame Atelier (*.frame.json)")
-        if not f:return False
-        old=self.path;self.path=f if f.endswith(".json") else f+".frame.json"
-        if self.save():return True
-        self.path=old;return False
-    def err(self,e):QMessageBox.warning(self,"Frame Atelier",str(e))
+        filename, _ = QFileDialog.getSaveFileName(
+            self, "Save project", str(self.path or "Stormglass.frame.json"),
+            "Frame Atelier (*.frame.json)")
+        if not filename:
+            return False
+        old = self.path
+        self.path = filename if filename.endswith(".json") else filename + ".frame.json"
+        if self.save():
+            return True
+        self.path = old
+        return False
+
+    def err(self, error):
+        QMessageBox.warning(self, "Frame Atelier", str(error))
+
+    def package(self):
+        default = "FramePackage"
+        if self.path:
+            default = Path(self.path).name.replace(".frame.json", "").replace(".json", "") or default
+        filename, _ = QFileDialog.getSaveFileName(
+            self, "Package project", default, "Zip archive (*.zip)")
+        if not filename:
+            return
+        if not filename.lower().endswith(".zip"):
+            filename += ".zip"
+        try:
+            target = package_project(self.project, filename, as_zip=True)
+            self.statusBar().showMessage(f"Packaged {Path(target).name}", 6000)
+        except (OSError, ProjectError) as exc:
+            self.err(exc)
+
+    # -- layer operations ----------------------------------------------
+
     def add_title(self):
-        t,ok=QInputDialog.getText(self,"Add title","Text")
-        if not ok or not t.strip():return
-        self.add_layer("text","Title",text=t[:180])
-    def add_layer(self,kind,name,**data):
-        self.remember(); l=dict(id=uuid.uuid4().hex,name=name,kind=kind,visible=True,opacity=1.,depth=.3,x=0.,y=0.,scale=1.,**data)
-        self.project["layers"].append(l);self.active_layer=l["id"];self.refresh();return l
+        text, ok = QInputDialog.getText(self, "Add title", "Text")
+        if ok and text.strip():
+            self.add_layer("text", "Title", text=text[:180])
+
+    def add_layer(self, kind, name, **data):
+        self.remember()
+        layer = normalize_layer(dict(
+            id=uuid.uuid4().hex, name=name, kind=kind, visible=True, opacity=1.,
+            depth=.3, x=0., y=0., scale=1., **data))
+        self.project["layers"].append(layer)
+        self.active_layer = layer["id"]
+        self.refresh()
+        return layer
+
     def import_image(self):
-        f,_=QFileDialog.getOpenFileName(self,"Import still","","Image files (*.png *.jpg *.jpeg *.webp *.bmp)")
-        if f:
+        filename, _ = QFileDialog.getOpenFileName(
+            self, "Import still or clip", "",
+            "Media (*.png *.jpg *.jpeg *.webp *.bmp *.mp4 *.webm *.gif);;"
+            "Images (*.png *.jpg *.jpeg *.webp *.bmp);;Video (*.mp4 *.webm *.gif)")
+        if filename:
+            self.import_files([filename])
+
+    def import_files(self, paths):
+        for path in paths:
+            suffix = Path(path).suffix.lower()
             try:
-                with Image.open(f) as p:
-                    if p.width*p.height>32_000_000:raise ValueError("Still exceeds the 32 MP limit for this preview.")
-                    p.verify()
-                self.add_layer("image",Path(f).stem[:100],path=str(Path(f).resolve()))
-            except (OSError,ValueError,Image.DecompressionBombError) as e:self.err(e)
+                if suffix in (".mp4", ".webm", ".gif"):
+                    self.add_layer("video", Path(path).stem[:100], path=str(Path(path).resolve()),
+                                   fps=self._probe_fps(path), loop_mode="loop",
+                                   trim_in=0.0, trim_out=None)
+                else:
+                    with Image.open(path) as image:
+                        if image.width * image.height > 32_000_000:
+                            raise ValueError("Still exceeds the 32 MP limit for this preview.")
+                        image.verify()
+                    self.add_layer("image", Path(path).stem[:100], path=str(Path(path).resolve()))
+            except (OSError, ValueError, Image.DecompressionBombError) as exc:
+                self.err(exc)
+
+    def _probe_fps(self, path):
+        probe = shutil.which("ffprobe")
+        if not probe:
+            return 24.0
+        try:
+            out = subprocess.check_output(
+                [probe, "-v", "error", "-select_streams", "v:0",
+                 "-show_entries", "stream=r_frame_rate", "-of", "default=nw=1:nk=1", path],
+                stderr=subprocess.DEVNULL, text=True, timeout=10).strip()
+            numerator, _, denominator = out.partition("/")
+            return max(1.0, float(numerator) / max(1.0, float(denominator or 1)))
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return 24.0
+
     def relink(self):
-        l=self.active()
-        if not l or l["kind"]!="image":return
-        f,_=QFileDialog.getOpenFileName(self,"Relink still","","Image files (*.png *.jpg *.jpeg *.webp *.bmp)")
-        if f:
-            try:
-                with Image.open(f) as im:
-                    if im.width*im.height>32_000_000:raise ValueError("Still exceeds 32 MP.")
-                    im.verify()
-                self.remember();l["path"]=str(Path(f).resolve());self.refresh()
-            except (OSError,ValueError,Image.DecompressionBombError) as e:self.err(e)
-    def cutout(self):
-        if not (l:=self.active()) or l["kind"]!="image":self.statusBar().showMessage("Select a still layer first.",4000);return
-        self.pause()
-        from PySide6.QtWidgets import QDialog,QDialogButtonBox
+        layer = self.active()
+        if layer is None or layer.get("kind") not in ("image", "video"):
+            self.statusBar().showMessage("Select an image or video layer first.", 4000)
+            return
+        filename, _ = QFileDialog.getOpenFileName(
+            self, "Relink asset", "",
+            "Media (*.png *.jpg *.jpeg *.webp *.bmp *.mp4 *.webm *.gif)")
+        if not filename:
+            return
         try:
-            with Image.open(l["path"]) as original:
-                if original.width*original.height>32_000_000:raise ValueError("Still exceeds 32 MP.")
-                preview=ImageOps.exif_transpose(original).convert("RGBA")
-                preview.thumbnail((900,600))
-            bits=preview.tobytes()
-            pix=QPixmap.fromImage(QImage(bits,preview.width,preview.height,preview.width*4,QImage.Format.Format_RGBA8888).copy())
-        except (OSError,ValueError,Image.DecompressionBombError) as err:self.err(err);return
-        d=QDialog(self);d.setWindowTitle("Create a cutout layer")
-        dv=QVBoxLayout(d);dv.addWidget(QLabel("Click around the region to keep. The original remains untouched."))
-        pad=MaskPad(pix);dv.addWidget(pad);box=QDialogButtonBox(QDialogButtonBox.StandardButton.Ok|QDialogButtonBox.StandardButton.Cancel)
-        box.accepted.connect(d.accept);box.rejected.connect(d.reject)
-        clear=box.addButton("Clear points",QDialogButtonBox.ButtonRole.ResetRole);clear.clicked.connect(lambda:(pad.points.clear(),pad.update()))
-        dv.addWidget(box)
-        if not d.exec() or len(pad.points)<3:return
-        b=pad.bounds()
-        try:
-            with Image.open(l["path"]) as original:
-                im=ImageOps.exif_transpose(original).convert("RGBA")
-            from PIL import ImageChops
-            mask=Image.new("L",im.size);ImageDraw.Draw(mask).polygon([((p.x()-b.x())*im.width/b.width(),(p.y()-b.y())*im.height/b.height()) for p in pad.points],fill=255)
-            im.putalpha(ImageChops.multiply(im.getchannel("A"),mask))
-            base=Path(self.path).parent/"frame-assets" if self.path else Path(QStandardPaths.writableLocation(QStandardPaths.StandardLocation.AppDataLocation))/"cutouts"
-            base.mkdir(parents=True,exist_ok=True); f=base/(uuid.uuid4().hex+".png");im.save(f)
             self.remember()
-            layer=dict(l,id=uuid.uuid4().hex,name=l["name"]+" cutout",path=str(f))
-            self.project["layers"].insert(self.project["layers"].index(l)+1,layer); self.active_layer=layer["id"];self.refresh()
-        except (OSError,ValueError,Image.DecompressionBombError) as e:self.err(e)
-    def move_layer(self,d):
-        l=self.active()
-        if not l:return
-        a=self.project["layers"];i=a.index(l);j=i+d
-        if 0<=j<len(a):self.remember();a[i],a[j]=a[j],a[i];self.refresh()
+            self.project = relink_asset(self.project, layer["id"], filename)
+            self.refresh()
+        except (OSError, ValueError) as exc:
+            self.err(exc)
+
+    def cutout(self):
+        layer = self.active()
+        if layer is None or layer.get("kind") != "image":
+            self.statusBar().showMessage("Select a still layer first.", 4000)
+            return
+        self.pause()
+        try:
+            with Image.open(layer["path"]) as original:
+                if original.width * original.height > 32_000_000:
+                    raise ValueError("Still exceeds 32 MP.")
+                preview = ImageOps.exif_transpose(original).convert("RGBA")
+                preview.thumbnail((900, 600))
+            bits = preview.tobytes()
+            pixmap = QPixmap.fromImage(
+                QImage(bits, preview.width, preview.height, preview.width * 4,
+                       QImage.Format.Format_RGBA8888).copy())
+        except (OSError, ValueError, Image.DecompressionBombError) as exc:
+            self.err(exc)
+            return
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Create a cutout layer")
+        layout = QVBoxLayout(dialog)
+        layout.addWidget(QLabel("Click around the region to keep. The original stays untouched."))
+        pad = MaskPad(pixmap)
+        layout.addWidget(pad)
+        box = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        box.accepted.connect(dialog.accept)
+        box.rejected.connect(dialog.reject)
+        clear = box.addButton("Clear points", QDialogButtonBox.ButtonRole.ResetRole)
+        clear.clicked.connect(lambda: (pad.points.clear(), pad.update()))
+        layout.addWidget(box)
+        if not dialog.exec() or len(pad.points) < 3:
+            return
+        bounds = pad.bounds()
+        try:
+            with Image.open(layer["path"]) as original:
+                image = ImageOps.exif_transpose(original).convert("RGBA")
+            mask = Image.new("L", image.size)
+            ImageDraw.Draw(mask).polygon(
+                [((point.x() - bounds.x()) * image.width / bounds.width(),
+                  (point.y() - bounds.y()) * image.height / bounds.height())
+                 for point in pad.points], fill=255)
+            image.putalpha(ImageChops.multiply(image.getchannel("A"), mask))
+            base = (Path(self.path).parent / "frame-assets" if self.path
+                    else Path(QStandardPaths.writableLocation(
+                        QStandardPaths.StandardLocation.AppDataLocation)) / "cutouts")
+            base.mkdir(parents=True, exist_ok=True)
+            filename = base / (uuid.uuid4().hex + ".png")
+            image.save(filename)
+            self.remember()
+            cutout = normalize_layer(dict(layer, id=uuid.uuid4().hex,
+                                          name=layer["name"] + " cutout",
+                                          path=str(filename)))
+            self.project["layers"].insert(self.project["layers"].index(layer) + 1, cutout)
+            self.active_layer = cutout["id"]
+            self.refresh()
+        except (OSError, ValueError, Image.DecompressionBombError) as exc:
+            self.err(exc)
+
+    def move_layer(self, delta):
+        layer = self.active()
+        if layer is None:
+            return
+        layers = self.project["layers"]
+        index = layers.index(layer)
+        target = index + delta
+        if 0 <= target < len(layers):
+            self.remember()
+            layers[index], layers[target] = layers[target], layers[index]
+            self.refresh()
+
+    def reorder_layer(self, layer_id, row):
+        layers = self.project["layers"]
+        index = next((i for i, layer in enumerate(layers) if layer["id"] == layer_id), None)
+        if index is None:
+            return
+        target = len(layers) - 1 - int(row)
+        target = max(0, min(len(layers) - 1, target))
+        if target != index:
+            self.remember()
+            layers.insert(target, layers.pop(index))
+            self.refresh()
+
     def remove_layer(self):
-        if (l:=self.active()):self.remember();self.project["layers"].remove(l);self.active_layer=None;self.refresh()
+        layer = self.active()
+        if layer is None:
+            return
+        self.remember()
+        self.project["layers"].remove(layer)
+        for child in self.project["layers"]:
+            if child.get("parent") == layer["id"]:
+                child["parent"] = None
+        self.active_layer = None
+        self.refresh()
+
+    def change_group(self, ids):
+        ids = list(ids or [])
+        if not ids:
+            layer = self.active()
+            if layer is None or layer.get("kind") != "group":
+                self.statusBar().showMessage("Select a group layer to ungroup.", 4000)
+                return
+            self.remember()
+            for child in self.project["layers"]:
+                if child.get("parent") == layer["id"]:
+                    child["parent"] = None
+            self.project["layers"].remove(layer)
+            self.active_layer = None
+            self.refresh()
+            return
+        self.remember()
+        group = normalize_layer(dict(id=uuid.uuid4().hex, name=f"Group {len(ids)}",
+                                     kind="group", depth=.3))
+        self.project["layers"].append(group)
+        for layer in self.project["layers"]:
+            if layer["id"] in ids:
+                layer["parent"] = group["id"]
+        self.active_layer = group["id"]
+        self.refresh()
+
+    # -- canvas edits ---------------------------------------------------
+
+    def _select_layer(self, layer_id):
+        if any(layer["id"] == layer_id for layer in self.project["layers"]):
+            self.active_layer = layer_id
+            self.layers_panel.set_active(layer_id)
+            self.inspect()
+            self.viewport.set_project(self.project, layer_id)
+            self.render()
+
+    def _begin_canvas_edit(self, layer_id):
+        layer = next((item for item in self.project["layers"] if item["id"] == layer_id), None)
+        if not self._editable(layer):
+            return
+        self.pause()
+        self.remember()
+
+    def _editable(self, layer):
+        return layer is not None and not effective_locked(self.project, layer)
+
+    def _drag_layer(self, layer_id, x, y):
+        layer = next((item for item in self.project["layers"] if item["id"] == layer_id), None)
+        if self._editable(layer):
+            layer["x"], layer["y"] = float(x), float(y)
+            self.render_async()
+
+    def _scale_layer(self, layer_id, scale):
+        layer = next((item for item in self.project["layers"] if item["id"] == layer_id), None)
+        if self._editable(layer):
+            layer["scale"] = float(scale)
+            self.render_async()
+
+    def _rotate_layer(self, layer_id, rotation):
+        layer = next((item for item in self.project["layers"] if item["id"] == layer_id), None)
+        if self._editable(layer):
+            layer["rotation"] = float(rotation)
+            self.render_async()
+
+    def _finish_canvas_edit(self):
+        self._commit_pending("Transform layer")
+        self.mark_dirty()
+        self.render()
+        self.inspect()
+
+    def render_async(self):
+        if self.preview_queue is None:
+            self.preview_queue = RenderQueue(self.backend, on_result=None)
+        size = self._preview_size()
+        frame = self.scrub.value()
+        self._preview_generation += 1
+        self.preview_queue.submit(
+            copy.deepcopy(self.project), frame / self.project["fps"], *size,
+            callback=lambda image, error: self.preview_bridge.ready.emit(image, error))
+
+    def _preview_ready(self, image, error):
+        if image is None:
+            return
+        bits = image.tobytes()
+        qimage = QImage(bits, image.width, image.height, image.width * 3,
+                        QImage.Format.Format_RGB888).copy()
+        self.current_pixmap = QPixmap.fromImage(qimage)
+        self.viewport.setPixmap(self.current_pixmap)
+        self.viewport.set_project(self.project, self.active_layer)
+        if self._auto_fit:
+            self.viewport.fit()
+            self._auto_fit = False
+
+    # -- playback -------------------------------------------------------
+
     def toggle_play(self):
-        if self.timer.isActive():self.pause()
+        if self.timer.isActive():
+            self.pause()
         else:
-            self.base_frame=self.scrub.value();self.t0=time.monotonic();self.timer.start();self.play_btn.setText("Pause")
-    def pause(self):self.timer.stop();self.play_btn.setText("Play")
+            self.base_frame = self.scrub.value()
+            self.t0 = time.monotonic()
+            self.timer.start()
+            self.play_btn.setText("Pause")
+
+    def pause(self):
+        self.timer.stop()
+        self.play_btn.setText("Play")
+
     def restart(self):
         self.scrub.setValue(0)
-        if self.timer.isActive():self.t0=time.monotonic();self.base_frame=0
+        if self.timer.isActive():
+            self.t0 = time.monotonic()
+            self.base_frame = 0
+
     def tick(self):
-        f=self.base_frame+int((time.monotonic()-self.t0)*self.project["fps"])
-        self.scrub.setValue(f%(self.scrub.maximum()+1))
-    def frame_change(self,_):
-        if not self.updating:self.render()
+        frame = self.base_frame + int((time.monotonic() - self.t0) * self.project["fps"])
+        self.scrub.setValue(frame % (self.scrub.maximum() + 1))
+
+    def frame_change(self, _):
+        if not self.updating:
+            self.render()
+
     def render(self):
-        frame=self.scrub.value();self.tc.setText(f"{frame/self.project['fps']:05.2f} s")
-        self.timeline.frame=frame;self.timeline.count=self.scrub.maximum()+1;self.timeline.fps=self.project["fps"];self.timeline.rows=[(l["name"],l["visible"],l["kind"]) for l in reversed(self.project["layers"])];self.timeline.update()
-        self.graph.nodes=[i["name"] for i in self.project["layers"] if i["visible"]];self.graph.update()
+        frame = self.scrub.value()
+        self.tc.setText(f"{frame / self.project['fps']:05.2f} s")
+        self.timeline.frame = frame
+        self.timeline.count = self.scrub.maximum() + 1
+        self.timeline.fps = self.project["fps"]
+        self.timeline.rows = [(layer["name"], layer.get("visible", True), layer["kind"])
+                              for layer in reversed(self.project["layers"])]
+        self.timeline.update()
+        self.graph.nodes = [layer["name"] for layer in self.project["layers"] if layer.get("visible", True)]
+        self.graph.update()
         try:
-            size=(408,724) if self.aspect.currentIndex() else (854,480)
-            im=self.renderer.render(self.project,frame/self.project["fps"],*size).convert("RGB")
-            b=im.tobytes();q=QImage(b,im.width,im.height,im.width*3,QImage.Format.Format_RGB888).copy()
-            self.current_pixmap=QPixmap.fromImage(q); self.fit_view()
-        except (RuntimeError,OSError,ValueError) as e:self.statusBar().showMessage(f"Preview: {e}")
+            size = self._preview_size()
+            image = self.renderer.render(self.project, frame / self.project["fps"], *size).convert("RGB")
+            bits = image.tobytes()
+            qimage = QImage(bits, image.width, image.height, image.width * 3,
+                            QImage.Format.Format_RGB888).copy()
+            self.current_pixmap = QPixmap.fromImage(qimage)
+            self.viewport.setPixmap(self.current_pixmap)
+            self.viewport.set_project(self.project, self.active_layer)
+            if self._auto_fit:
+                self.viewport.fit()
+                self._auto_fit = False
+        except (RuntimeError, OSError, ValueError) as exc:
+            self.statusBar().showMessage(f"Preview: {exc}")
+
     def fit_view(self):
-        if self.current_pixmap is not None:self.viewport.setPixmap(self.current_pixmap.scaled(self.viewport.size()-QSize(3,3),Qt.AspectRatioMode.KeepAspectRatio,Qt.TransformationMode.SmoothTransformation))
-    def eventFilter(self,obj,event):
-        if obj is getattr(self,"viewport",None) and event.type()==QEvent.Type.Resize:QTimer.singleShot(0,self.fit_view)
-        return super().eventFilter(obj,event)
-    def resizeEvent(self,e):
-        super().resizeEvent(e)
-        if hasattr(self,"viewport"):self.fit_view()
-    def snapshot(self):
-        self.pause()
-        f,_=QFileDialog.getSaveFileName(self,"Save still","Stormglass.png","PNG (*.png)")
-        if f:
+        self.viewport.fit()
+        self.toolbar.set_zoom_text(f"{self.viewport.zoom_percent():.0f}%")
+
+    def zoom_100(self):
+        self.viewport.set_zoom_percent(100)
+        self.toolbar.set_zoom_text("100%")
+
+    def _toggle_guide(self, name, value):
+        self.viewport.set_guides(name, value)
+
+    def _toggle_generate(self, value):
+        self.gen_dock.setVisible(bool(value))
+
+    def _show_generate(self):
+        self.gen_dock.show()
+        self.toolbar.generate.setChecked(True)
+
+    def _insert_selected_result(self):
+        self.gen_panel._emit_result(self.gen_panel.insertRequested)
+
+    def free_vram(self):
+        self.gen_panel.free_vram()
+
+    # -- generation results --------------------------------------------
+
+    def _gen_changed(self, job):
+        # Called from a worker thread; only flip a flag for the UI thread.
+        self._gen_dirty = True
+
+    def insert_generated(self, paths, metadata):
+        for path in paths:
+            self._add_generated(path, metadata, replace=False)
+
+    def replace_generated(self, paths, metadata):
+        if paths:
+            self._add_generated(paths[0], metadata, replace=True)
+
+    def _add_generated(self, path, metadata, replace=False):
+        suffix = Path(path).suffix.lower()
+        kind = "video" if suffix in (".mp4", ".webm", ".gif") else "image"
+        data = {"path": str(path), "generation_metadata": dict(metadata or {})}
+        if kind == "video":
+            data.update(fps=float((metadata or {}).get("fps") or 24), loop_mode="loop",
+                        trim_in=0.0, trim_out=None)
+        else:
+            data["mask_path"] = None
+        if replace:
+            layer = self.active()
+            if layer is None or layer.get("kind") == "group":
+                self.statusBar().showMessage("Select an image or video layer to replace.", 5000)
+                return
+            self.remember()
+            layer.update(data)
+            layer["kind"] = kind
+            self.refresh()
+            return
+        self.add_layer(kind, Path(path).stem[:100], **data)
+        self.statusBar().showMessage(f"Inserted generated {kind}: {Path(path).name}", 6000)
+
+    # -- still and video export ---------------------------------------
+
+    def _canvas_png(self):
+        if self.current_pixmap is None:
+            return None
+        try:
+            width, height = aspect_size(self._preset(), 1024)
+            frame = self.renderer.render(
+                self.project, self.scrub.value() / self.project["fps"], width, height).convert("RGB")
+            buffer = io.BytesIO()
+            frame.save(buffer, "PNG")
+            return buffer.getvalue(), width, height
+        except (OSError, RuntimeError, ValueError):
+            image = self.current_pixmap.toImage()
+            data = QByteArray()
+            buffer = QBuffer(data)
+            buffer.open(QIODevice.OpenModeFlag.WriteOnly)
+            image.save(buffer, "PNG")
+            buffer.close()
+            return bytes(data.data()), image.width(), image.height()
+
+    def _layer_png(self):
+        layer = self.active()
+        if layer is None or layer.get("kind") not in ("image", "video"):
+            return None
+        try:
+            if layer.get("kind") == "image":
+                with Image.open(layer["path"]) as raw:
+                    image = ImageOps.exif_transpose(raw).convert("RGBA")
+                buffer = io.BytesIO()
+                image.save(buffer, "PNG")
+                return buffer.getvalue(), image.width, image.height
+            ffmpeg = shutil.which("ffmpeg")
+            if not ffmpeg:
+                return None
+            import tempfile
+            fd, temp = tempfile.mkstemp(suffix=".png")
+            import os
+            os.close(fd)
             try:
-                self.renderer.check_assets(self.project)
-                self.renderer.render(self.project,self.scrub.value()/self.project["fps"],*((1080,1920) if self.aspect.currentIndex() else (1920,1080))).save(f if f.lower().endswith(".png") else f+".png")
-            except (OSError,RuntimeError,ValueError) as e:self.err(e)
+                subprocess.run([ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error",
+                                "-ss", "0", "-i", layer["path"], "-frames:v", "1", "-y", temp],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20)
+                with Image.open(temp) as raw:
+                    image = raw.convert("RGBA")
+                buffer = io.BytesIO()
+                image.save(buffer, "PNG")
+                return buffer.getvalue(), image.width, image.height
+            finally:
+                try:
+                    os.unlink(temp)
+                except OSError:
+                    pass
+        except (OSError, ValueError, subprocess.SubprocessError, Image.DecompressionBombError):
+            return None
+
+    def snapshot(self):
+        if self.still_thread is not None:
+            self.statusBar().showMessage("A still export is already running.", 4000)
+            return
+        self.pause()
+        filename, _ = QFileDialog.getSaveFileName(
+            self, "Save still", "Stormglass.png",
+            "PNG (*.png);;WebP (*.webp);;JPEG (*.jpg *.jpeg)")
+        if not filename:
+            return
+        suffix = Path(filename).suffix.lower()
+        if suffix not in (".png", ".webp", ".jpg", ".jpeg"):
+            filename += ".png"
+        self.start_still_export(filename, self._still_size())
+
+    def start_still_export(self, filename, size):
+        self.still_progress = QProgressDialog("Rendering high-resolution still…", "Cancel", 0, 0, self)
+        self.still_progress.setWindowTitle("Frame Atelier still export")
+        self.still_progress.setWindowModality(Qt.WindowModality.WindowModal)
+        self.still_progress.setAutoClose(False)
+        self.still_progress.setMinimumDuration(0)
+        self.still_thread = QThread(self)
+        self.still_job = StillExportJob(
+            copy.deepcopy(self.project), filename, size, self.backend,
+            self.scrub.value() / self.project["fps"])
+        self.still_job.moveToThread(self.still_thread)
+        self.still_thread.started.connect(self.still_job.run)
+        self.still_job.finished.connect(self.still_success)
+        self.still_job.failed.connect(self.still_failure)
+        self.still_job.finished.connect(self.still_thread.quit)
+        self.still_job.failed.connect(self.still_thread.quit)
+        self.still_thread.finished.connect(self.still_job.deleteLater)
+        self.still_thread.finished.connect(self.still_cleanup)
+        self.still_progress.canceled.connect(self.still_job.cancel.set)
+        self.still_thread.start()
+        self.still_progress.show()
+
+    def still_success(self, path):
+        self.statusBar().showMessage(f"Saved {Path(path).name}", 8000)
+
+    def still_failure(self, reason):
+        if reason == "Export canceled.":
+            self.statusBar().showMessage(reason, 8000)
+        else:
+            self.err(reason)
+
+    def still_cleanup(self):
+        if self.still_progress is not None:
+            self.still_progress.deleteLater()
+        self.still_progress = None
+        if self.still_thread is not None:
+            self.still_thread.deleteLater()
+        self.still_thread = None
+        self.still_job = None
+
     def export(self):
-        if self.thread:return
+        if self.thread:
+            return
         self.pause()
-        mode,ok=QInputDialog.getItem(self,"Render video","Delivery format",["1080p landscape · 1920 × 1080","1080p portrait · 1080 × 1920","720p draft · 1280 × 720"],0,False)
-        if not ok:return
-        f,_=QFileDialog.getSaveFileName(self,"Export shot","Stormglass.mp4","MP4 (*.mp4)")
-        if not f:return
-        size=(1080,1920) if "portrait" in mode else (1280,720) if "720p" in mode else (1920,1080)
-        self.start_export(f if f.lower().endswith(".mp4") else f+".mp4",size)
-    def start_export(self,f,size):
-        self.progress=QProgressDialog("Rendering from original layers…","Cancel",0,100,self);self.progress.setWindowTitle("Frame Atelier export")
-        self.progress.setWindowModality(Qt.WindowModality.WindowModal);self.progress.setAutoClose(False);self.progress.setValue(0)
-        self.thread=QThread(self);self.job=ExportJob(copy.deepcopy(self.project),f,size,self.backend);self.job.moveToThread(self.thread)
-        self.thread.started.connect(self.job.run); self.job.progress.connect(self.progress.setValue)
-        self.job.finished.connect(self.export_success);self.job.failed.connect(self.export_failure)
-        self.job.finished.connect(self.thread.quit);self.job.failed.connect(self.thread.quit)
-        self.thread.finished.connect(self.job.deleteLater);self.thread.finished.connect(self.export_cleanup)
-        self.progress.canceled.connect(self.job.cancel.set);self.thread.start();self.progress.show()
-    def export_success(self,p):self.statusBar().showMessage("Exported "+Path(p).name,8000)
-    def export_failure(self,reason):
-        if reason=="Export canceled.":self.statusBar().showMessage(reason,8000)
-        else:self.err(reason)
+        choice, ok = QInputDialog.getItem(
+            self, "Render video", "Delivery format",
+            ["MP4 · H.264", "WebM · VP9", "GIF"], 0, False)
+        if not ok:
+            return
+        extension = ".webm" if "WebM" in choice else ".gif" if "GIF" in choice else ".mp4"
+        filename, _ = QFileDialog.getSaveFileName(
+            self, "Export shot", "Stormglass" + extension,
+            "MP4 (*.mp4);;WebM (*.webm);;GIF (*.gif)")
+        if not filename:
+            return
+        if not filename.lower().endswith(extension):
+            filename += extension
+        self.start_export(filename, self._video_size())
+
+    def start_export(self, filename, size):
+        if self.thread is not None:
+            self.statusBar().showMessage("An export is already running.", 4000)
+            return
+        self.progress = QProgressDialog("Rendering from original layers…", "Cancel", 0, 100, self)
+        self.progress.setWindowTitle("Frame Atelier export")
+        self.progress.setWindowModality(Qt.WindowModality.WindowModal)
+        self.progress.setAutoClose(False)
+        self.progress.setValue(0)
+        self.thread = QThread(self)
+        self.job = ExportJob(copy.deepcopy(self.project), filename, size, self.backend)
+        self.job.moveToThread(self.thread)
+        self.thread.started.connect(self.job.run)
+        self.job.progress.connect(self.progress.setValue)
+        self.job.finished.connect(self.export_success)
+        self.job.failed.connect(self.export_failure)
+        self.job.finished.connect(self.thread.quit)
+        self.job.failed.connect(self.thread.quit)
+        self.thread.finished.connect(self.job.deleteLater)
+        self.thread.finished.connect(self.export_cleanup)
+        self.progress.canceled.connect(self.job.cancel.set)
+        self.thread.start()
+        self.progress.show()
+
+    def export_success(self, path):
+        self.statusBar().showMessage("Exported " + Path(path).name, 8000)
+
+    def export_failure(self, reason):
+        if reason == "Export canceled.":
+            self.statusBar().showMessage(reason, 8000)
+        else:
+            self.err(reason)
+
     def export_cleanup(self):
-        self.progress.deleteLater();self.progress=None;self.thread.deleteLater();self.thread=None;self.job=None
-    def closeEvent(self,e):
-        if self.thread or not self.confirm():e.ignore();return
+        if self.progress is not None:
+            self.progress.deleteLater()
+        self.progress = None
+        if self.thread is not None:
+            self.thread.deleteLater()
+        self.thread = None
+        self.job = None
+
+    # -- autosave, help and shutdown ----------------------------------
+
+    def _autosave_tick(self):
+        if not self.dirty or self.saving:
+            return
+        try:
+            self.session.project = self.project
+            self.session.note_autosave()
+        except (OSError, ValueError):
+            pass
+
+    def show_shortcuts(self):
+        QMessageBox.information(
+            self, "Keyboard shortcuts",
+            "<b>Frame Atelier shortcuts</b><br><br>"
+            "<b>Ctrl+N</b> new shot<br><b>Ctrl+O</b> open project<br>"
+            "<b>Ctrl+S</b> save<br><b>Ctrl+E</b> export video<br>"
+            "<b>Ctrl+Z</b> undo<br><b>Ctrl+Shift+Z</b> redo<br>"
+            "<b>Ctrl+Space</b> play / pause<br><b>Ctrl+0</b> fit to view<br>"
+            "<b>Ctrl+1</b> 100% zoom<br><b>Ctrl+G</b> generate studio<br>"
+            "Wheel zooms; Space+drag pans; drag the layer to move; "
+            "corner handles scale; the top handle rotates; Shift constrains.")
+
+    def closeEvent(self, event):
+        if self.thread or self.still_thread or not self.confirm():
+            event.ignore()
+            return
         self.pause()
-        if hasattr(self.renderer,"close"):self.renderer.close()
-        e.accept()
+        self.autosave.discard(self.path)
+        if self.preview_queue is not None:
+            self.preview_queue.close(1.0)
+        try:
+            self.gen_queue.close(1.0)
+        except Exception:
+            pass
+        if hasattr(self.renderer, "close"):
+            self.renderer.close()
+        event.accept()
+
 
 def main():
-    ap=argparse.ArgumentParser(description="Frame Atelier offline shot editor")
-    ap.add_argument("project",nargs="?");ap.add_argument("--backend",choices=["auto","gpu","cpu"],default="auto")
-    ap.add_argument("--render-demo",metavar="MP4");ap.add_argument("--portrait",action="store_true")
-    ap.add_argument("--version",action="version",version=__version__)
-    args=ap.parse_args()
+    parser = argparse.ArgumentParser(description="Frame Atelier offline shot editor")
+    parser.add_argument("project", nargs="?")
+    parser.add_argument("--backend", choices=["auto", "gpu", "cpu"], default="auto")
+    parser.add_argument("--render-demo", metavar="MP4")
+    parser.add_argument("--portrait", action="store_true")
+    parser.add_argument("--version", action="version", version=__version__)
+    args = parser.parse_args()
     if args.render_demo:
-        export_mp4(make_demo(),args.render_demo,*( (1080,1920) if args.portrait else (1920,1080)),backend=args.backend)
+        export_mp4(make_demo(), args.render_demo,
+                   *((1080, 1920) if args.portrait else (1920, 1080)), backend=args.backend)
         return
-    app=QApplication([sys.argv[0]]);app.setApplicationName("Frame Atelier");app.setOrganizationName("Frame Atelier")
-    icon_path=ASSETS/"icon"/"frame-atelier-256.png"
-    if icon_path.is_file():app.setWindowIcon(QIcon(str(icon_path)))
-    app.setStyle("Fusion");app.setStyleSheet(STYLE)
-    win=Studio(args.backend)
+    app = QApplication([sys.argv[0]])
+    app.setApplicationName("Frame Atelier")
+    app.setOrganizationName("Frame Atelier")
+    icon_path = ASSETS / "icon" / "frame-atelier-256.png"
+    if icon_path.is_file():
+        app.setWindowIcon(QIcon(str(icon_path)))
+    app.setStyle("Fusion")
+    app.setStyleSheet(STYLE)
+    window = Studio(args.backend)
     if args.project:
-        try:win.load(load_project(args.project),args.project)
-        except (ValueError,OSError) as e:win.err(e)
-    win.show();sys.exit(app.exec())
+        try:
+            project = load_project(args.project, migrate=True)
+            if not window._offer_recovery(args.project):
+                window.load(project, args.project)
+        except (ValueError, OSError) as exc:
+            window.err(exc)
+    window.show()
+    sys.exit(app.exec())

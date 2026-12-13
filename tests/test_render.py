@@ -9,7 +9,7 @@ import unittest
 
 from PIL import Image, ImageDraw
 
-from fa.render import ExportCancelled, Renderer, export_mp4
+from fa.render import ExportCancelled, Renderer, export_mp4, export_still, export_with_preset
 
 
 class StageFixture(unittest.TestCase):
@@ -93,6 +93,111 @@ class StageFixture(unittest.TestCase):
             export_mp4(self.project, target, 160, 90, lambda _: stopped.set(), stopped, "cpu")
         self.assertEqual(before, target.read_bytes())
         self.assertEqual([], list(self.path.glob(".frame-atelier-*")))
+
+
+
+class ExtendedRenderTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = Path(self.tmp.name)
+        background = Image.new("RGBA", (96, 54), (30, 58, 95, 255))
+        background.save(self.path / "bg.png")
+        foreground = Image.new("RGBA", (96, 54), (200, 90, 40, 255))
+        ImageDraw.Draw(foreground).rectangle((10, 10, 40, 40), fill=(20, 140, 210, 200))
+        foreground.save(self.path / "fg.png")
+        common = dict(visible=True, opacity=1, x=0, y=0, scale=1)
+        self.project = dict(version=1, schema_version=2, title="Render", duration=1, fps=8,
+                            camera=0, layers=[
+                                dict(common, id="bg", name="Background", kind="image",
+                                     depth=0, path=str(self.path / "bg.png")),
+                                dict(common, id="fg", name="Foreground", kind="image",
+                                     depth=.4, path=str(self.path / "fg.png")),
+                            ])
+
+    def test_render_is_deterministic_and_cache_reuses_unchanged_layers(self):
+        with Renderer("cpu") as renderer:
+            first = renderer.render(self.project, 0, 192, 108)
+            keys = set(renderer._sprites.items)
+            self.assertGreater(len(keys), 0)
+            changed = deepcopy(self.project)
+            changed["layers"][-1]["x"] = .12
+            second = renderer.render(changed, 0, 192, 108)
+            self.assertNotEqual(first.tobytes(), second.tobytes())
+            self.assertTrue(keys & set(renderer._sprites.items),
+                            "unchanged background sprite should stay cached")
+            self.assertEqual(second.tobytes(), renderer.render(changed, 0, 192, 108).tobytes())
+
+    def test_blend_modes_differ_and_are_deterministic(self):
+        with Renderer("cpu") as renderer:
+            normal = renderer.render(self.project, 0, 160, 90).tobytes()
+            for mode in ("multiply", "screen", "overlay", "soft_light", "add"):
+                with self.subTest(mode=mode):
+                    altered = deepcopy(self.project)
+                    altered["layers"][-1]["blend_mode"] = mode
+                    output = renderer.render(altered, 0, 160, 90)
+                    self.assertEqual(output.size, (160, 90))
+                    self.assertNotEqual(output.tobytes(), normal)
+                    self.assertEqual(output.tobytes(), renderer.render(altered, 0, 160, 90).tobytes())
+
+    def test_effects_and_rotation(self):
+        with Renderer("cpu") as renderer:
+            altered = deepcopy(self.project)
+            altered["layers"][-1]["effects"] = {
+                "blur": 1.5, "exposure": .4, "tint": [1, .8, .6],
+                "shadow": .4, "glow": .2}
+            altered["layers"][-1]["rotation"] = 20
+            image = renderer.render(altered, 0, 160, 90)
+            self.assertEqual(image.size, (160, 90))
+            self.assertEqual(image.tobytes(), renderer.render(altered, 0, 160, 90).tobytes())
+
+    def test_still_export_sizes_and_formats(self):
+        for name, size in (("land.png", (320, 180)), ("portrait.png", (180, 320)),
+                           ("square.png", (200, 200))):
+            with self.subTest(name=name):
+                target = export_still(self.project, self.path / name, *size, backend="cpu")
+                with Image.open(target) as image:
+                    self.assertEqual(image.size, size)
+        webp = export_still(self.project, self.path / "still.webp", 320, 180,
+                            supersample=2, backend="cpu")
+        with Image.open(webp) as image:
+            self.assertEqual(image.size, (320, 180))
+            self.assertEqual(image.format, "WEBP")
+        jpeg = export_still(self.project, self.path / "still.jpg", 320, 180,
+                            supersample=2, backend="cpu")
+        with Image.open(jpeg) as image:
+            self.assertEqual(image.size, (320, 180))
+            self.assertEqual(image.format, "JPEG")
+
+    def test_aspect_presets_supersampled(self):
+        targets = {"16:9": (320, 180), "9:16": (180, 320),
+                   "1:1": (200, 200), "4:5": (160, 200)}
+        for preset, expected in targets.items():
+            with self.subTest(preset=preset):
+                name = preset.replace(":", "x") + ".png"
+                target = export_with_preset(
+                    self.project, self.path / name, preset,
+                    long_edge=max(expected), supersample=2, backend="cpu")
+                with Image.open(target) as image:
+                    self.assertEqual(image.size, expected)
+                    self.assertEqual(image.format, "PNG")
+
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "FFmpeg required")
+    def test_video_layer_frame_extraction(self):
+        clip = self.path / "clip.mp4"
+        subprocess.run(["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+                        "-f", "lavfi", "-i", "color=c=red:s=64x64:d=0.5:r=8",
+                        "-pix_fmt", "yuv420p", str(clip)], check=True)
+        project = deepcopy(self.project)
+        project["layers"].append(dict(id="clip", name="Clip", kind="video", path=str(clip),
+                                      visible=True, opacity=1, depth=0, x=0, y=0, scale=1,
+                                      fps=8, loop_mode="loop", trim_in=0, trim_out=.5))
+        with Renderer("cpu") as renderer:
+            image = renderer.render(project, 0, 64, 64)
+            red = image.getpixel((32, 32))
+            self.assertGreater(red[0], 150)
+            self.assertGreater(red[0], red[1] + 40)
+            self.assertEqual(image.tobytes(), renderer.render(project, 0, 64, 64).tobytes())
 
 
 if __name__ == "__main__":

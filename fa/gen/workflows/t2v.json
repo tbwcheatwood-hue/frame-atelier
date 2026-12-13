@@ -1,0 +1,66 @@
+{
+  "_comment": "Editable text-to-video skeleton for ComfyUI video models (Wan / LTX-Video / CogVideoX / SVD). Replace the placeholder class_type values with the nodes your ComfyUI install actually exposes. Placeholders: %prompt% %negative_prompt% %model% %seed% %steps% %cfg% %width% %height% %frames% %fps% %motion%.",
+  "1": {
+    "class_type": "CheckpointLoaderSimple",
+    "inputs": {
+      "ckpt_name": "%model%"
+    }
+  },
+  "2": {
+    "class_type": "CLIPTextEncode",
+    "inputs": {
+      "text": "%prompt%",
+      "clip": ["1", 1]
+    }
+  },
+  "3": {
+    "class_type": "CLIPTextEncode",
+    "inputs": {
+      "text": "%negative_prompt%",
+      "clip": ["1", 1]
+    }
+  },
+  "4": {
+    "class_type": "WanImageToVideo",
+    "inputs": {
+      "positive": ["2", 0],
+      "negative": ["3", 0],
+      "vae": ["1", 2],
+      "width": "%width%",
+      "height": "%height%",
+      "length": "%frames%",
+      "batch_size": 1,
+      "motion_strength": "%motion%"
+    }
+  },
+  "5": {
+    "class_type": "KSampler",
+    "inputs": {
+      "seed": "%seed%",
+      "steps": "%steps%",
+      "cfg": "%cfg%",
+      "sampler_name": "euler",
+      "scheduler": "normal",
+      "denoise": 1.0,
+      "model": ["1", 0],
+      "positive": ["4", 0],
+      "negative": ["4", 1],
+      "latent_image": ["4", 2]
+    }
+  },
+  "6": {
+    "class_type": "VAEDecode",
+    "inputs": {
+      "samples": ["5", 0],
+      "vae": ["1", 2]
+    }
+  },
+  "7": {
+    "class_type": "SaveVideo",
+    "inputs": {
+      "video": ["6", 0],
+      "fps": "%fps%",
+      "filename_prefix": "frame-atelier-t2v"
+    }
+  }
+}

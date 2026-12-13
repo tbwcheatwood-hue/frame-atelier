@@ -1,15 +1,35 @@
-"""Version-one Frame Atelier scene documents (no GUI or rendering dependencies)."""
+"""Frame Atelier scene documents (no GUI or rendering dependencies).
+
+The on-disk core stays ``version: 1`` for backward compatibility.  Additive
+features (groups, locking, video layers, effects, generation metadata) are
+described by ``schema_version`` and are only filled in by
+``migrate_project`` so loading a legacy document returns exactly the data that
+was written.
+"""
 
 import copy
 import json
 import math
 import os
 from pathlib import Path
+import shutil
 import tempfile
+import zipfile
+
+from fa.contracts import (
+    BLEND_MODES,
+    EFFECT_DEFAULTS,
+    LAYER_KINDS,
+    LOOP_MODES,
+    SCHEMA_VERSION,
+    normalize_effects,
+    normalize_project,
+)
 
 VERSION = 1
 MAX_PROJECT_BYTES = 16 * 1024 * 1024
 MAX_LAYERS = 1024
+ASSET_KINDS = ("image", "video")
 
 
 class ProjectError(ValueError):
@@ -27,8 +47,8 @@ def _has_string(obj, field, location, *, allow_empty=False):
     return val
 
 
-def _number(obj, field, location):
-    val = obj.get(field)
+def _number(obj, field, location, *, default=None):
+    val = obj.get(field, default)
     if type(val) not in (int, float):
         _fail(f"{location}{field}", "expected a finite number")
     try:
@@ -39,16 +59,105 @@ def _number(obj, field, location):
     _fail(f"{location}{field}", "expected a finite number")
 
 
-def validate_project(project):
-    """Validate required fields; trailing metadata is retained for round-trips.
+def _optional_number(obj, field, location):
+    if field in obj and obj[field] is not None:
+        return _number(obj, field, location)
+    return None
 
-    Layer order is back-to-front. Paths can be absolute or project-relative on
-    disk; load_project normalizes them for the editor.
-    """
+
+def _optional_bool(obj, field, location):
+    if field in obj and type(obj[field]) is not bool:
+        _fail(f"{location}{field}", "expected true or false")
+
+
+def _validate_effects(layer, location):
+    effects = layer.get("effects")
+    if effects is None:
+        return
+    if not isinstance(effects, dict):
+        _fail(location + "effects", "expected an object")
+    for field in ("blur", "exposure", "shadow", "glow"):
+        _optional_number(effects, field, location + "effects.")
+    tint = effects.get("tint")
+    if tint is not None:
+        if not isinstance(tint, (list, tuple)) or len(tint) != 3:
+            _fail(location + "effects.tint", "expected three numbers")
+        for index, value in enumerate(tint):
+            if type(value) not in (int, float) or not math.isfinite(value):
+                _fail(f"{location}effects.tint[{index}]", "expected a finite number")
+
+
+def _validate_generation_metadata(layer, location):
+    meta = layer.get("generation_metadata")
+    if meta is None:
+        return
+    if not isinstance(meta, dict):
+        _fail(location + "generation_metadata", "expected an object")
+    for field in ("engine", "model", "prompt", "negative_prompt", "workflow"):
+        if field in meta and not isinstance(meta[field], str):
+            _fail(location + f"generation_metadata.{field}", "expected a string")
+    for field in ("seed", "steps", "frames", "fps"):
+        if field in meta and meta[field] is not None:
+            if type(meta[field]) is not int:
+                _fail(location + f"generation_metadata.{field}", "expected an integer")
+    for field in ("cfg", "width", "height", "duration"):
+        if field in meta and meta[field] is not None:
+            if type(meta[field]) not in (int, float) or not math.isfinite(meta[field]):
+                _fail(location + f"generation_metadata.{field}", "expected a finite number")
+
+
+def _validate_video(layer, location):
+    path = _has_string(layer, "path", location)
+    if "\x00" in path:
+        _fail(location + "path", "must not contain a null character")
+    if "fps" in layer:
+        fps = _number(layer, "fps", location)
+        if fps <= 0:
+            _fail(location + "fps", "must be positive")
+    loop = layer.get("loop_mode")
+    if loop is not None and loop not in LOOP_MODES:
+        _fail(location + "loop_mode", f"expected one of {', '.join(LOOP_MODES)}")
+    trim_in = _optional_number(layer, "trim_in", location)
+    trim_out = _optional_number(layer, "trim_out", location)
+    if trim_in is not None and trim_in < 0:
+        _fail(location + "trim_in", "must not be negative")
+    if trim_in is not None and trim_out is not None and trim_out <= trim_in:
+        _fail(location + "trim_out", "must be greater than trim_in")
+
+
+def _validate_parents(layers):
+    by_id = {layer["id"]: layer for layer in layers}
+    for index, layer in enumerate(layers):
+        parent = layer.get("parent")
+        if parent is None:
+            continue
+        location = f"layers[{index}].parent"
+        if not isinstance(parent, str):
+            _fail(location, "expected a layer id or null")
+        target = by_id.get(parent)
+        if target is None or target.get("kind") != "group":
+            _fail(location, "must reference a group layer")
+    # Cycle detection follows the parent chain; visited nodes are memoized.
+    for layer in layers:
+        seen = set()
+        node = layer
+        while node is not None:
+            if node["id"] in seen:
+                _fail(f"layers[{layers.index(layer)}].parent", "group cycle detected")
+            seen.add(node["id"])
+            node = by_id.get(node.get("parent"))
+
+
+def validate_project(project):
+    """Validate required fields; additive metadata is retained for round-trips."""
     if not isinstance(project, dict):
         _fail("project", "expected an object")
     if type(project.get("version")) is not int or project["version"] != VERSION:
         _fail("version", f"only version {VERSION} is supported")
+    if "schema_version" in project:
+        schema = project["schema_version"]
+        if type(schema) is not int or schema < 1:
+            _fail("schema_version", "expected an integer of at least 1")
     _has_string(project, "title", "")
     if not .01 <= _number(project, "duration", "") <= 600:
         _fail("duration", "must be between 0.01 and 600 seconds")
@@ -74,10 +183,17 @@ def validate_project(project):
             path = _has_string(layer, "path", loc)
             if "\x00" in path:
                 _fail(loc + "path", "must not contain a null character")
+            mask = layer.get("mask_path")
+            if mask is not None and (not isinstance(mask, str) or not mask.strip()):
+                _fail(loc + "mask_path", "expected a nonempty string or null")
         elif kind == "text":
             _has_string(layer, "text", loc, allow_empty=True)
+        elif kind == "video":
+            _validate_video(layer, loc)
+        elif kind == "group":
+            pass
         else:
-            _fail(loc + "kind", "expected image or text")
+            _fail(loc + "kind", "expected image, text, video or group")
         if type(layer.get("visible")) is not bool:
             _fail(loc + "visible", "expected true or false")
         if not 0 <= _number(layer, "opacity", loc) <= 1:
@@ -86,6 +202,15 @@ def validate_project(project):
             _number(layer, field, loc)
         if _number(layer, "scale", loc) <= 0:
             _fail(loc + "scale", "must be positive")
+        _optional_number(layer, "rotation", loc)
+        _optional_bool(layer, "locked", loc)
+        _optional_bool(layer, "solo", loc)
+        blend = layer.get("blend_mode")
+        if blend is not None and blend not in BLEND_MODES:
+            _fail(loc + "blend_mode", f"expected one of {', '.join(BLEND_MODES)}")
+        _validate_effects(layer, loc)
+        _validate_generation_metadata(layer, loc)
+    _validate_parents(layers)
 
 
 def _unique_object(pairs):
@@ -107,8 +232,13 @@ def _abs(path):
     return Path(os.path.abspath(os.fspath(path)))
 
 
-def load_project(path):
-    """Read a v1 JSON project. A missing asset can later be relinked."""
+def load_project(path, *, migrate=False):
+    """Read a v1 JSON project. A missing asset can later be relinked.
+
+    ``migrate=True`` returns a normalized copy with every additive default set.
+    The default is deliberately non-mutating so a legacy document round-trips
+    exactly as written.
+    """
     path = _abs(path)
     with path.open("rb") as stream:
         raw = stream.read(MAX_PROJECT_BYTES + 1)
@@ -126,8 +256,12 @@ def load_project(path):
         raise ProjectError(f"invalid project JSON: {exc}") from exc
     validate_project(project)
     for layer in project["layers"]:
-        if layer["kind"] == "image":
+        if layer["kind"] in ASSET_KINDS:
             layer["path"] = str(_abs(path.parent / layer["path"]))
+            if layer.get("mask_path"):
+                layer["mask_path"] = str(_abs(path.parent / layer["mask_path"]))
+    if migrate:
+        project = normalize_project(project)
     return project
 
 
@@ -143,13 +277,21 @@ def save_project(project, path):
     try:
         document = copy.deepcopy(project)
         for layer in document["layers"]:
-            if layer["kind"] == "image":
+            if layer["kind"] in ASSET_KINDS:
                 source = _abs(path.parent / layer["path"])
                 layer["path"] = (
                     source.relative_to(path.parent).as_posix()
                     if source.is_relative_to(path.parent)
                     else str(source)
                 )
+                mask = layer.get("mask_path")
+                if mask:
+                    mask_source = _abs(path.parent / mask)
+                    layer["mask_path"] = (
+                        mask_source.relative_to(path.parent).as_posix()
+                        if mask_source.is_relative_to(path.parent)
+                        else str(mask_source)
+                    )
         raw = (json.dumps(document, ensure_ascii=False, indent=2, allow_nan=False) + "\n").encode("utf-8")
     except (TypeError, ValueError, RecursionError) as exc:
         raise ProjectError(f"could not serialize project: {exc}") from exc
@@ -179,9 +321,204 @@ def save_project(project, path):
             pass
 
 
+def migrate_project(project):
+    """Return a normalized deep copy with all additive defaults applied."""
+    validate_project(project)
+    return normalize_project(copy.deepcopy(project))
+
+
+def _by_id(project):
+    return {layer["id"]: layer for layer in project.get("layers", [])}
+
+
+def _ancestors(project, layer):
+    by_id = _by_id(project)
+    parent = layer.get("parent")
+    while parent is not None:
+        group = by_id.get(parent)
+        if group is None:
+            return
+        yield group
+        parent = group.get("parent")
+
+
+def effective_visibility(project, layer):
+    """Visibility after group visibility and solo-view rules."""
+    if not layer.get("visible", True):
+        return False
+    for group in _ancestors(project, layer):
+        if not group.get("visible", True):
+            return False
+    if not solo_active(project):
+        return True
+    # A solo layer, or any layer inside a solo group, stays visible.
+    if layer.get("solo"):
+        return True
+    return any(group.get("solo") for group in _ancestors(project, layer))
+
+
+def effective_locked(project, layer):
+    if layer.get("locked"):
+        return True
+    return any(group.get("locked") for group in _ancestors(project, layer))
+
+
+def solo_active(project):
+    return any(layer.get("solo") for layer in project.get("layers", ()))
+
+
+def iter_asset_layers(project):
+    for layer in project.get("layers", ()):
+        if layer.get("kind") in ASSET_KINDS:
+            yield layer
+
+
+def asset_paths(project):
+    return [layer["path"] for layer in iter_asset_layers(project) if layer.get("path")]
+
+
+def placeholder_assets(project):
+    """Return ``(id, name)`` pairs for layers whose media is unresolved."""
+    return [(layer["id"], layer.get("name", layer["id"]))
+            for layer in iter_asset_layers(project)
+            if not layer.get("path") or not Path(layer["path"]).is_file()]
+
+
 def missing_assets(project):
-    """Return the IDs (in scene order) of unresolved image layers."""
-    return [
-        layer["id"] for layer in project["layers"]
-        if layer["kind"] == "image" and not Path(layer["path"]).is_file()
-    ]
+    """Return the IDs (in scene order) of unresolved image/video layers."""
+    return [item_id for item_id, _ in placeholder_assets(project)]
+
+
+def relink_asset(project, layer_id, new_path):
+    """Return a copy with one asset layer pointed at a new file."""
+    document = copy.deepcopy(project)
+    target = next((layer for layer in document.get("layers", ()) if layer.get("id") == layer_id), None)
+    if target is None:
+        raise ProjectError(f"{layer_id}: unknown layer")
+    if target.get("kind") not in ASSET_KINDS:
+        raise ProjectError(f"{layer_id}: not an asset layer")
+    target["path"] = str(_abs(new_path))
+    return document
+
+
+def insert_layer(project, layer, index=None):
+    document = copy.deepcopy(project)
+    if index is None:
+        document["layers"].append(copy.deepcopy(layer))
+    else:
+        document["layers"].insert(index, copy.deepcopy(layer))
+    return document
+
+
+def delete_layer(project, layer_id):
+    document = copy.deepcopy(project)
+    document["layers"] = [layer for layer in document["layers"] if layer["id"] != layer_id]
+    for layer in document["layers"]:
+        if layer.get("parent") == layer_id:
+            layer["parent"] = None
+    return document
+
+
+def reorder_layer(project, layer_id, delta):
+    document = copy.deepcopy(project)
+    layers = document["layers"]
+    index = next((i for i, layer in enumerate(layers) if layer["id"] == layer_id), None)
+    if index is None:
+        return document
+    target = max(0, min(len(layers) - 1, index + int(delta)))
+    layers.insert(target, layers.pop(index))
+    return document
+
+
+def move_layer_to_group(project, layer_id, group_id):
+    document = copy.deepcopy(project)
+    target = next((layer for layer in document["layers"] if layer["id"] == layer_id), None)
+    if target is None:
+        raise ProjectError(f"{layer_id}: unknown layer")
+    if group_id is not None:
+        group = next((layer for layer in document["layers"] if layer["id"] == group_id), None)
+        if group is None or group.get("kind") != "group":
+            raise ProjectError(f"{group_id}: not a group layer")
+        if group_id == layer_id:
+            raise ProjectError("a group cannot be its own parent")
+        node = group
+        while node is not None:
+            if node.get("id") == layer_id:
+                raise ProjectError("group cycle detected")
+            parent = node.get("parent")
+            node = next((layer for layer in document["layers"] if layer["id"] == parent), None)
+    target["parent"] = group_id
+    return document
+
+
+def _resolve_source(path, project):
+    candidate = Path(os.fspath(path))
+    if candidate.is_absolute():
+        return candidate
+    return Path(os.getcwd()) / candidate
+
+
+def _unique_name(name, used):
+    candidate = name
+    stem, suffix = Path(name).stem, Path(name).suffix
+    counter = 2
+    while candidate.lower() in used:
+        candidate = f"{stem}-{counter}{suffix}"
+        counter += 1
+    used.add(candidate.lower())
+    return candidate
+
+
+def package_project(project, destination, *, as_zip=False):
+    """Bundle the document and every existing asset into a portable package.
+
+    The original project and its original files are never modified.  Saved
+    asset references become ``assets/<name>`` so the package folder can move
+    anywhere.  With ``as_zip=True`` the folder is written as a single zip.
+    """
+    validate_project(project)
+    destination = _abs(destination)
+    if as_zip and destination.suffix.lower() != ".zip":
+        destination = destination.with_suffix(".zip")
+    parent = destination.parent
+    parent.mkdir(parents=True, exist_ok=True)
+    staging = Path(tempfile.mkdtemp(prefix=".frame-package-", dir=parent))
+    try:
+        assets_dir = staging / "assets"
+        assets_dir.mkdir()
+        document = copy.deepcopy(project)
+        used = set()
+        for layer in document.get("layers", ()):
+            if layer.get("kind") not in ASSET_KINDS:
+                continue
+            for field in ("path", "mask_path"):
+                raw = layer.get(field)
+                if not raw:
+                    continue
+                source = _resolve_source(raw, project)
+                if not source.is_file():
+                    continue
+                name = _unique_name(source.name or "asset", used)
+                shutil.copy2(source, assets_dir / name)
+                layer[field] = f"assets/{name}"
+        title = "".join(ch for ch in str(project.get("title", "project")) if ch.isalnum() or ch in "-_ ").strip()
+        document_path = staging / f"{title or 'project'}.frame.json"
+        save_project(document, document_path)
+        if as_zip:
+            with zipfile.ZipFile(destination, "w", zipfile.ZIP_DEFLATED) as archive:
+                for item in sorted(staging.rglob("*")):
+                    if item.is_file():
+                        archive.write(item, item.relative_to(staging).as_posix())
+            return destination
+        destination.mkdir(parents=True, exist_ok=True)
+        for item in sorted(staging.iterdir()):
+            target = destination / item.name
+            if item.is_dir():
+                if target.exists():
+                    shutil.rmtree(target)
+                shutil.copytree(item, target)
+            else:
+                shutil.copy2(item, target)
+        return destination
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
