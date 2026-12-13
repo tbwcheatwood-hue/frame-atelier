@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import time
 from pathlib import Path
@@ -54,6 +55,9 @@ class Autosave:
         try:
             return load_project(target)
         except (OSError, ProjectError):
+            # A corrupt recovery file must not be offered again and again.
+            with contextlib.suppress(OSError):
+                target.unlink()
             return None
 
     def recover(self, project_path) -> dict | None:
@@ -63,12 +67,8 @@ class Autosave:
         return self.path_for(project_path).is_file()
 
     def discard(self, project_path) -> None:
-        try:
+        with contextlib.suppress(OSError):
             self.path_for(project_path).unlink()
-        except FileNotFoundError:
-            pass
-        except OSError:
-            pass
 
     def due(self, now=None) -> bool:
         moment = self.clock() if now is None else float(now)

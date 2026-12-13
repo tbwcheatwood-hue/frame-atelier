@@ -243,8 +243,8 @@ class LLMPanel(QFrame):
         self.config.set_llm_config(config)
         try:
             self.config.save()
-        except OSError:
-            pass
+        except OSError as exc:
+            self.status.setText(f"Could not save the unload preference: {exc}")
 
     # -- workflows ------------------------------------------------------
     def _payload(self, workflow: str, mode: str | None) -> dict:
@@ -474,6 +474,8 @@ class LLMPanel(QFrame):
 
     # -- shutdown -------------------------------------------------------
     def shutdown(self):
+        if self._closed:
+            return
         self._closed = True
         self.timer.stop()
         self.worker.close(1.0)

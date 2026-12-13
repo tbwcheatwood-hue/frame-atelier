@@ -1,8 +1,9 @@
 """Exercise the actual native UI and asynchronous export path with no models."""
-import sys, tempfile, time
+import sys, tempfile, threading, time
 from pathlib import Path
 from unittest.mock import patch
 from PySide6.QtCore import Qt
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QFileDialog, QTabWidget
 from PIL import Image
 from fa.app import Studio, STYLE
@@ -61,8 +62,17 @@ with tempfile.TemporaryDirectory() as d:
     assert ui.gen_panel and ui.gen_panel.tabs.count()==4
     assert ui.gen_panel.backend.count()==3 and ui.gen_panel.jobs_list.count()==0
     assert ui.inspector.blend.count()==6 and len(ui.inspector.effects)==4
-    assert ui.repo_panel and ui.repo_panel.repo_filter.count()==8
+    assert ui.repo_panel and ui.repo_panel.repo_filter.count()==12
     assert ui.repo_panel.orientation.count()==4
+    assert ui.repo_panel.import_edit and ui.repo_panel.github_button
+    assert ui.repo_panel.url_button and callable(ui.repo_panel.project_dir_provider)
+    assert ui.gen_panel.video_source.count()==3
+    assert ui.gen_panel.video_fit.count()==2 and ui.gen_panel.video_aspect.count()==3
+    assert ui.gen_panel.error_banner.isHidden()
+    ui.gen_panel._show_error("ComfyUI rejected the workflow (HTTP 400): Node 4 ckpt_name")
+    assert not ui.gen_panel.error_banner.isHidden()
+    assert "Node 4 ckpt_name" in ui.gen_panel.error_banner.text()
+    ui.gen_panel._clear_error(); assert ui.gen_panel.error_banner.isHidden()
     assert ui.llm_panel and ui.llm_panel.workflow.count()==5
     assert ui.llm_panel.unload_before.isChecked()
     assert hasattr(ui.gen_panel,"image_enhance") and hasattr(ui.gen_panel,"video_enhance")
@@ -71,6 +81,8 @@ with tempfile.TemporaryDirectory() as d:
     ui.resize(1380,900); app.processEvents()
     assert ui.viewport.width() >= ui.width()*0.65
     ui.resize(1280,720); app.processEvents()
+    assert ui.viewport.width() >= ui.width()*0.65
+    ui.resize(1920,1080); app.processEvents()
     assert ui.viewport.width() >= ui.width()*0.65
     ui.resize(1380,900); app.processEvents()
     for name, index in (("layers",0),("assets",1),("generate",2),("llm",3)):
@@ -106,7 +118,19 @@ with tempfile.TemporaryDirectory() as d:
     assert dialog.findChild(QTabWidget).count()==2
     dialog.close()
     assert ui._is_text_input(ui.repo_panel.search_edit)
+    assert ui._is_text_input(ui.repo_panel.import_edit)
+    assert ui._is_text_input(ui.gen_panel.image_prompt)
+    assert ui._is_text_input(ui.gen_panel.image_steps)
     assert not ui._is_text_input(ui.viewport)
+    # Real key events inside text/spin widgets must never reach the canvas.
+    focus_layers=len(ui.project["layers"])
+    for field in (ui.gen_panel.image_prompt,ui.repo_panel.search_edit,
+                  ui.gen_panel.image_steps):
+        field.setFocus();app.processEvents()
+        QTest.keyClick(field,Qt.Key.Key_Delete)
+        QTest.keyClick(field,Qt.Key.Key_Left)
+        app.processEvents()
+        assert len(ui.project["layers"])==focus_layers
     # Scene direction receives the current stage aspect.
     ui.aspect.setCurrentIndex(1); app.processEvents()
     ui.llm_panel.set_project(ui.project, ui._preset())
@@ -160,6 +184,24 @@ with tempfile.TemporaryDirectory() as d:
         assert ui.project["layers"][-1]["generation_metadata"]["engine"]=="test"
         ui.undo()
         assert ui.layers.count()==before_count
+    # A repository asset goes to the I2V source without adding a layer.
+    from fa.contracts import RemoteAsset
+    with tempfile.TemporaryDirectory() as repo_dir:
+        repo_image=Path(repo_dir)/"harbour.png"
+        Image.new("RGB",(640,360),(30,60,90)).save(repo_image)
+        repo_asset=RemoteAsset(id="loc:1",source="loc",title="Harbour",
+                               full_url="https://x/harbour.jpg")
+        layers_before=ui.layers.count()
+        with patch.object(ui.repo_manager,"download_to_project",return_value=repo_image):
+            ui.repo_panel.i2vRequested.emit(repo_asset)
+        assert ui.layers.count()==layers_before
+        assert ui.gen_panel._i2v_source==str(repo_image)
+        assert ui.gen_panel.tabs.currentIndex()==1
+        assert ui.gen_panel.video_mode.currentIndex()==1
+        assert ui.gen_panel.video_source.currentData()=="imported"
+        assert ui.gen_panel.video_source_preview.pixmap() is not None
+        ui.gen_panel.clear_i2v_source()
+        assert ui.gen_panel._i2v_source is None
     ui.gen_panel.refresh_jobs(); app.processEvents()
     ui.project["duration"]=.25
     output=Path(d)/"from-ui.mp4"
@@ -168,5 +210,16 @@ with tempfile.TemporaryDirectory() as d:
     while ui.thread and time.monotonic()<timeout:app.processEvents();time.sleep(.015)
     assert not ui.thread and output.stat().st_size>300
 ui.dirty=False
-ui.close()
+ui.close();app.processEvents()
+assert ui.gen_queue._closed
+assert not any(worker.is_alive() for worker in ui.gen_queue._workers)
+_leak_deadline=time.monotonic()+5
+while time.monotonic()<_leak_deadline:
+    _leaked=[t.name for t in threading.enumerate()
+             if t is not threading.main_thread() and not t.daemon]
+    if not _leaked:
+        break
+    app.processEvents();time.sleep(.02)
+assert not [t.name for t in threading.enumerate()
+            if t is not threading.main_thread() and not t.daemon]
 print("PASS: native UI, shared history, layer ordering, presets, still/video export, project save/reopen")

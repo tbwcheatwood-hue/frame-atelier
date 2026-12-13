@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import logging
 import threading
 import time
 import uuid
@@ -11,8 +12,10 @@ from typing import Any, Callable
 
 from fa.contracts import LLMConfig
 
-from .lmstudio import LLMCancelled, LLMError, LMStudioClient
+from .lmstudio import LLMCancelled, LMStudioClient
 from .prompts import build_messages, parse_response
+
+log = logging.getLogger(__name__)
 
 
 @dataclass
@@ -129,14 +132,16 @@ class LLMWorker:
             self._queue.clear()
             self._condition.notify_all()
         self._thread.join(timeout)
+        if self._thread.is_alive():
+            log.debug("LM Studio worker is still finishing after close()")
 
     def _notify(self, job: TextJob) -> None:
         callback = self.on_change
         if callback is not None:
             try:
                 callback(job)
-            except Exception:
-                pass
+            except Exception as exc:  # a UI callback must not kill the worker
+                log.debug("LLM on_change callback failed: %s", exc)
 
     def _run(self) -> None:
         while True:
@@ -182,7 +187,7 @@ class LLMWorker:
                     job.status = "canceled"
                     job.error = "Canceled"
                     self._condition.notify_all()
-            except (LLMError, Exception) as exc:
+            except Exception as exc:
                 with self._condition:
                     if event.is_set():
                         job.status = "canceled"
@@ -195,8 +200,8 @@ class LLMWorker:
                 if client is not None:
                     try:
                         client.close()
-                    except Exception:
-                        pass
+                    except (OSError, RuntimeError) as exc:
+                        log.debug("LM Studio client close failed: %s", exc)
                 with self._condition:
                     self._cancel.pop(job_id, None)
                     self._condition.notify_all()

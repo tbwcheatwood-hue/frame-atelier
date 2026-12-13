@@ -3,11 +3,19 @@
 from __future__ import annotations
 
 import json
+import logging
+import re
 import urllib.error
+import urllib.parse
 import urllib.request
 from typing import Any, Iterable
 
 from fa.contracts import LLMConfig, LLMResponse
+
+log = logging.getLogger(__name__)
+
+MAX_RESPONSE_BYTES = 16 * 1024 * 1024
+MAX_STREAM_BYTES = 8 * 1024 * 1024
 
 
 class LLMError(RuntimeError):
@@ -20,8 +28,9 @@ class LLMCancelled(LLMError):
 
 def _headers(token: str = "") -> dict[str, str]:
     headers = {"Content-Type": "application/json", "Accept": "application/json"}
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
+    clean = str(token or "").replace("\r", "").replace("\n", "").strip()
+    if clean:
+        headers["Authorization"] = f"Bearer {clean}"
     return headers
 
 
@@ -34,29 +43,42 @@ def _parse(raw: bytes) -> Any:
         return None
 
 
+def validate_url(url: str) -> str:
+    text = str(url or "").strip()
+    parsed = urllib.parse.urlparse(text)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise LLMError(f"LM Studio needs an http:// or https:// URL, got: {text[:120]}")
+    return text
+
+
 def http_json(url: str, payload: bytes | None = None,
               headers: dict[str, str] | None = None, timeout: float = 15,
               method: str | None = None) -> tuple[int, Any, bytes]:
     request = urllib.request.Request(
-        url, data=payload, headers=headers or {},
+        validate_url(url), data=payload, headers=headers or {},
         method=method or ("POST" if payload is not None else "GET"))
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
-            raw = response.read()
-            return int(response.status), _parse(raw), raw
+            status = int(response.status)
+            raw = response.read(MAX_RESPONSE_BYTES + 1)
     except urllib.error.HTTPError as exc:
-        raw = exc.read()
+        raw = exc.read(MAX_RESPONSE_BYTES + 1)
         return int(exc.code), _parse(raw), raw
     except (urllib.error.URLError, OSError, TimeoutError) as exc:
         reason = getattr(exc, "reason", exc)
         raise LLMError(f"Cannot reach LM Studio: {reason}") from exc
+    if len(raw) > MAX_RESPONSE_BYTES:
+        raise LLMError("LM Studio returned an oversized response")
+    return status, _parse(raw), raw
 
 
 def http_stream(url: str, payload: bytes | None = None,
                 headers: dict[str, str] | None = None,
                 timeout: float = 120) -> Iterable[bytes]:
     """Yield raw SSE lines and always close the response."""
-    request = urllib.request.Request(url, data=payload, headers=headers or {},
+    hdrs = dict(headers or {})
+    hdrs.setdefault("Accept", "text/event-stream")
+    request = urllib.request.Request(validate_url(url), data=payload, headers=hdrs,
                                      method="POST" if payload is not None else "GET")
     try:
         response = urllib.request.urlopen(request, timeout=timeout)
@@ -69,11 +91,14 @@ def http_stream(url: str, payload: bytes | None = None,
     try:
         for line in response:
             yield line
+    except (urllib.error.URLError, OSError, TimeoutError) as exc:
+        reason = getattr(exc, "reason", exc)
+        raise LLMError(f"LM Studio stream failed: {reason}") from exc
     finally:
         try:
             response.close()
-        except Exception:
-            pass
+        except OSError as exc:
+            log.debug("LM Studio stream close failed: %s", exc)
 
 
 def _short(raw: bytes, limit: int = 400) -> str:
@@ -245,18 +270,30 @@ class LMStudioClient:
         if not chosen:
             raise LLMError("No LM Studio model selected")
         use_stream = self.config.streaming if stream is None else bool(stream)
+        try:
+            temp = float(self.config.temperature if temperature is None else temperature)
+        except (TypeError, ValueError):
+            temp = 0.7
+        try:
+            token_limit = int(self.config.max_tokens if max_tokens is None else max_tokens)
+        except (TypeError, ValueError):
+            token_limit = int(self.config.max_tokens or 512)
         payload: dict[str, Any] = {
             "model": chosen,
             "messages": messages,
-            "temperature": float(self.config.temperature if temperature is None else temperature),
-            "max_tokens": int(self.config.max_tokens if max_tokens is None else max_tokens),
+            "temperature": max(0.0, min(2.0, temp)),
+            "max_tokens": max(16, min(32768, token_limit)),
             "stream": use_stream,
         }
         body = json.dumps(payload).encode("utf-8")
         url = self.base_url + "/v1/chat/completions"
+        if _cancelled(cancel):
+            raise LLMCancelled("Generation canceled.")
         if not use_stream:
             status, parsed, raw = http_json(url, body, self._headers(),
                                             timeout=self._timeout())
+            if _cancelled(cancel):
+                raise LLMCancelled("Generation canceled.")
             if status != 200 or not isinstance(parsed, dict):
                 raise LLMError(f"LM Studio chat returned HTTP {status}: {_short(raw)}")
             choices = parsed.get("choices") or []
@@ -272,48 +309,72 @@ class LMStudioClient:
         usage: dict[str, Any] = {}
         finish = ""
         model_name = chosen
+        finished = False
+        pending: list[str] = []
+        total_bytes = 0
+
+        def consume_event(data: str) -> None:
+            nonlocal usage, finish, model_name, finished
+            data = data.strip()
+            if not data or data == "[DONE]":
+                finished = True
+                return
+            try:
+                parsed = json.loads(data)
+            except ValueError:
+                return
+            if not isinstance(parsed, dict):
+                return
+            model_name = str(parsed.get("model") or model_name)
+            if isinstance(parsed.get("usage"), dict):
+                usage = dict(parsed["usage"])
+            choices = parsed.get("choices") or []
+            if not choices:
+                return
+            choice = choices[0] or {}
+            delta = choice.get("delta") or {}
+            chunk = str(delta.get("content") or choice.get("text") or "")
+            if chunk:
+                pieces.append(chunk)
+                if callable(progress):
+                    progress("".join(pieces), chunk)
+            if choice.get("finish_reason"):
+                finish = str(choice["finish_reason"])
+
         try:
+            stop = False
             for raw_line in stream_lines:
                 if _cancelled(cancel):
                     raise LLMCancelled("Generation canceled.")
-                line = raw_line.decode("utf-8", errors="replace") if isinstance(raw_line, bytes) else str(raw_line)
-                line = line.strip()
-                if not line or line.startswith(":"):
-                    continue
-                if not line.startswith("data:"):
-                    continue
-                data = line[5:].strip()
-                if data == "[DONE]":
+                total_bytes += len(raw_line)
+                if total_bytes > MAX_STREAM_BYTES:
+                    raise LLMError("LM Studio stream exceeded the size limit")
+                chunk = (raw_line.decode("utf-8", errors="replace")
+                         if isinstance(raw_line, bytes) else str(raw_line))
+                for line in re.split(r"\r\n|\r|\n", chunk):
+                    if not line:
+                        if pending:
+                            consume_event("\n".join(pending))
+                            pending.clear()
+                        if finished:
+                            stop = True
+                            break
+                        continue
+                    if line.startswith(":"):
+                        continue
+                    if line.startswith("data:"):
+                        pending.append(line[5:].lstrip())
+                if stop:
                     break
-                try:
-                    parsed = json.loads(data)
-                except ValueError:
-                    continue
-                if not isinstance(parsed, dict):
-                    continue
-                model_name = str(parsed.get("model") or model_name)
-                if isinstance(parsed.get("usage"), dict):
-                    usage = dict(parsed["usage"])
-                choices = parsed.get("choices") or []
-                if choices:
-                    choice = choices[0] or {}
-                    delta = choice.get("delta") or {}
-                    chunk = str(delta.get("content") or choice.get("text") or "")
-                    if chunk:
-                        pieces.append(chunk)
-                        if callable(progress):
-                            progress("".join(pieces), chunk)
-                    if choice.get("finish_reason"):
-                        finish = str(choice["finish_reason"])
-                if _cancelled(cancel):
-                    raise LLMCancelled("Generation canceled.")
+            if pending and not finished:
+                consume_event("\n".join(pending))
         finally:
             close = getattr(stream_lines, "close", None)
             if callable(close):
                 try:
                     close()
-                except Exception:
-                    pass
+                except (OSError, RuntimeError) as exc:
+                    log.debug("LM Studio stream generator close failed: %s", exc)
         return LLMResponse(text="".join(pieces), model=model_name, usage=usage,
                            finish_reason=finish, raw={})
 

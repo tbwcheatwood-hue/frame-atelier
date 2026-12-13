@@ -10,6 +10,7 @@ from typing import Any
 from fa.contracts import GenRequest, GenResult, GenSettings
 
 from .base import (
+    MAX_MEDIA_BYTES,
     BackendError,
     GenerationBackend,
     check_cancel,
@@ -21,6 +22,7 @@ from .base import (
     random_seed,
     resolve_output_dir,
     save_base64,
+    validate_http_url,
 )
 
 
@@ -44,7 +46,7 @@ class HttpApiBackend(GenerationBackend):
             host = settings.host or "127.0.0.1"
             port = settings.port or 8080
             base = f"http://{host}:{port}"
-        return base.rstrip("/")
+        return validate_http_url(base.rstrip("/"))
 
     def available(self) -> bool:
         return True
@@ -90,8 +92,8 @@ class HttpApiBackend(GenerationBackend):
         data: str | None = None
         url: str | None = None
         if isinstance(entry, str):
-            if entry.startswith("http://") or entry.startswith("https://"):
-                url = entry
+            if entry.startswith(("http://", "https://")):
+                url = validate_http_url(entry)
             elif entry.startswith("data:"):
                 data = entry
             else:
@@ -99,6 +101,8 @@ class HttpApiBackend(GenerationBackend):
         elif isinstance(entry, dict):
             data = entry.get("b64_json") or entry.get("b64") or entry.get("base64") or entry.get("data")
             url = entry.get("url")
+            if isinstance(url, str) and url:
+                url = validate_http_url(url)
             explicit = entry.get("format") or entry.get("ext")
             if explicit:
                 ext = "." + str(explicit).lstrip(".")
@@ -125,6 +129,8 @@ class HttpApiBackend(GenerationBackend):
         if not paths and raw:
             sniffed = content_type if content_type.startswith(("image/", "video/")) else _sniff(raw)
             if sniffed:
+                if len(raw) > MAX_MEDIA_BYTES:
+                    raise BackendError("HTTP endpoint returned an oversized media payload")
                 ext = ".mp4" if sniffed.startswith("video/") else default_ext
                 path = output_filename(outdir, mode, job_id, ext)
                 path.write_bytes(raw)

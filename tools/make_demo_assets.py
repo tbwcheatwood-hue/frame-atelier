@@ -3,12 +3,18 @@
 import math
 import random
 from pathlib import Path
-import numpy as np
+
+try:
+    import numpy as np
+except ImportError as exc:  # pragma: no cover - developer tool only
+    raise SystemExit(
+        "tools/make_demo_assets.py needs numpy: python3 -m pip install numpy") from exc
+
 from PIL import Image,ImageDraw,ImageFilter
 
 W,H=1600,900
 ROOT=Path(__file__).resolve().parent.parent/'assets'
-ROOT.mkdir(exist_ok=True)
+ROOT.mkdir(parents=True,exist_ok=True)
 r=random.Random(816424)
 X,Y=np.meshgrid(np.arange(W),np.arange(H))
 def blank(): return Image.new('RGBA',(W,H))

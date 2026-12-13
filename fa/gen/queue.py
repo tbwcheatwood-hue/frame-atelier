@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import logging
 import threading
 import time
 import uuid
@@ -12,6 +13,15 @@ from typing import Any, Callable
 from fa.contracts import GenJob, GenRequest, GenSettings
 
 from .base import BackendError, CancelledError, GenerationBackend, _empty_cuda_cache, make_backend
+
+log = logging.getLogger(__name__)
+
+
+def _as_int(value: Any) -> int | None:
+    try:
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
 
 
 class GenerationQueue:
@@ -112,12 +122,13 @@ class GenerationQueue:
         settings = GenSettings()
         with self._lock:
             if self._jobs:
-                settings = copy.deepcopy(sorted(self._jobs.values(), key=lambda job: job.created)[-1].settings)
+                settings = copy.deepcopy(
+                    sorted(self._jobs.values(), key=lambda job: job.created)[-1].settings)
         try:
             backend = self.backend_factory(settings)
             backend.free_vram()
-        except Exception:
-            pass
+        except (BackendError, OSError, RuntimeError) as exc:
+            log.debug("VRAM cleanup failed: %s", exc)
         _empty_cuda_cache()
 
     def close(self, timeout: float = 5.0) -> None:
@@ -133,6 +144,8 @@ class GenerationQueue:
             self._condition.notify_all()
         for worker in self._workers:
             worker.join(timeout)
+            if worker.is_alive():
+                log.debug("Worker %s is still finishing after close()", worker.name)
 
     # -- worker ---------------------------------------------------------
 
@@ -141,8 +154,8 @@ class GenerationQueue:
         if callback is not None:
             try:
                 callback(job)
-            except Exception:
-                pass
+            except Exception as exc:  # a UI callback must not kill the worker
+                log.debug("on_change callback failed: %s", exc)
 
     def _worker(self) -> None:
         while True:
@@ -168,15 +181,7 @@ class GenerationQueue:
                 settings.extra.setdefault("output_dir", str(self.output_dir))
                 backend = self.backend_factory(settings)
                 report = lambda info: self._progress(job, info)
-                try:
-                    result = backend.generate(job.request, settings, report, cancel)
-                except TypeError as exc:
-                    # Pluggable backends may use the lighter (request, progress,
-                    # cancel) shape; retry once before reporting a real failure.
-                    try:
-                        result = backend.generate(job.request, progress=report, cancel=cancel)
-                    except TypeError:
-                        raise exc
+                result = backend.generate(job.request, settings, report, cancel)
                 with self._lock:
                     if cancel.is_set():
                         job.status = "canceled"
@@ -213,8 +218,8 @@ class GenerationQueue:
                 if backend is not None:
                     try:
                         backend.free_vram()
-                    except Exception:
-                        pass
+                    except (BackendError, OSError, RuntimeError) as exc:
+                        log.debug("Post-job VRAM cleanup failed: %s", exc)
                 else:
                     _empty_cuda_cache()
                 with self._lock:
@@ -233,10 +238,12 @@ class GenerationQueue:
                     job.progress = max(job.progress, min(0.99, float(info["progress"])))
                 except (TypeError, ValueError):
                     pass
-            if "step" in info:
-                job.step = int(info["step"])
-            if "total_steps" in info and int(info["total_steps"]) > 0:
-                job.total_steps = int(info["total_steps"])
+            step = _as_int(info.get("step"))
+            if step is not None:
+                job.step = max(0, step)
+            total = _as_int(info.get("total_steps"))
+            if total is not None and total > 0:
+                job.total_steps = total
             if "message" in info:
                 job.message = str(info["message"])
             if info.get("preview"):

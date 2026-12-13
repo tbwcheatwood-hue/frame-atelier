@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import concurrent.futures
+import sys
 from pathlib import Path
 
 from PySide6.QtCore import QObject, QSize, Qt, Signal
 from PySide6.QtGui import QIcon, QImage, QPixmap
 from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QFileDialog, QFormLayout,
                                QFrame, QGridLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit,
-                               QListWidget, QListWidgetItem, QPushButton, QToolButton,
+                               QListWidget, QListWidgetItem, QMenu, QPushButton, QToolButton,
                                QVBoxLayout)
 
 from fa.config import AppConfig
@@ -20,6 +21,7 @@ from fa.repos import RepoManager
 class _Bridge(QObject):
     searchDone = Signal(object, int)
     thumbDone = Signal(str, object)
+    importDone = Signal(object, str)
 
 
 class RepoPanel(QFrame):
@@ -40,6 +42,9 @@ class RepoPanel(QFrame):
             max_workers=4, thread_name_prefix="fa-repo-ui")
         self._closed = False
         self._searching = False
+        self._importing = False
+        self._import_kind = ""
+        self.project_dir_provider = None
         self._generation = 0
         self._page = 1
         self._query = ""
@@ -48,6 +53,7 @@ class RepoPanel(QFrame):
         self.bridge = _Bridge(self)
         self.bridge.searchDone.connect(self._search_done)
         self.bridge.thumbDone.connect(self._thumb_done)
+        self.bridge.importDone.connect(self._import_done)
         self._build()
         self._load_settings()
 
@@ -82,6 +88,21 @@ class RepoPanel(QFrame):
         search_row.addWidget(self.keyword_button, 1)
         layout.addLayout(search_row)
 
+        import_row = QHBoxLayout()
+        import_row.setSpacing(6)
+        self.import_edit = QLineEdit()
+        self.import_edit.setPlaceholderText(
+            "owner/repo@branch#subfolder · or direct image URL")
+        self.import_edit.returnPressed.connect(self._import_auto)
+        self.github_button = QPushButton("Import GitHub")
+        self.github_button.clicked.connect(self._import_github)
+        self.url_button = QPushButton("Import URL")
+        self.url_button.clicked.connect(self._import_url)
+        import_row.addWidget(self.import_edit, 1)
+        import_row.addWidget(self.github_button)
+        import_row.addWidget(self.url_button)
+        layout.addLayout(import_row)
+
         filters = QFormLayout()
         filters.setContentsMargins(0, 0, 0, 0)
         filters.setHorizontalSpacing(8)
@@ -109,6 +130,8 @@ class RepoPanel(QFrame):
         self.results.setWordWrap(True)
         self.results.setUniformItemSizes(True)
         self.results.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.results.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.results.customContextMenuRequested.connect(self._card_menu)
         self.results.itemSelectionChanged.connect(self._selection_changed)
         self.results.itemDoubleClicked.connect(lambda _: self._insert())
         layout.addWidget(self.results, 1)
@@ -179,9 +202,15 @@ class RepoPanel(QFrame):
         self.pexels_key.setEchoMode(QLineEdit.EchoMode.Password)
         self.pixabay_key = QLineEdit()
         self.pixabay_key.setEchoMode(QLineEdit.EchoMode.Password)
+        self.smithsonian_key = QLineEdit()
+        self.smithsonian_key.setEchoMode(QLineEdit.EchoMode.Password)
+        self.github_token = QLineEdit()
+        self.github_token.setEchoMode(QLineEdit.EchoMode.Password)
         form.addRow("Unsplash key", self.unsplash_key)
         form.addRow("Pexels key", self.pexels_key)
         form.addRow("Pixabay key", self.pixabay_key)
+        form.addRow("Smithsonian key", self.smithsonian_key)
+        form.addRow("GitHub token", self.github_token)
         self.save_settings_button = QPushButton("Save Asset Hub Settings")
         self.save_settings_button.clicked.connect(self.save_settings)
         form.addRow(self.save_settings_button)
@@ -204,6 +233,8 @@ class RepoPanel(QFrame):
         self.unsplash_key.setText(settings.get("unsplash_key") or "")
         self.pexels_key.setText(settings.get("pexels_key") or "")
         self.pixabay_key.setText(settings.get("pixabay_key") or "")
+        self.smithsonian_key.setText(settings.get("smithsonian_key") or "")
+        self.github_token.setText(settings.get("github_token") or "")
 
     def _add_folder(self):
         folder = QFileDialog.getExistingDirectory(self, "Add local asset library")
@@ -221,6 +252,8 @@ class RepoPanel(QFrame):
             "unsplash_key": self.unsplash_key.text().strip(),
             "pexels_key": self.pexels_key.text().strip(),
             "pixabay_key": self.pixabay_key.text().strip(),
+            "smithsonian_key": self.smithsonian_key.text().strip(),
+            "github_token": self.github_token.text().strip(),
         }
 
     def save_settings(self):
@@ -238,7 +271,7 @@ class RepoPanel(QFrame):
 
     # -- search ---------------------------------------------------------
     def search(self):
-        if self._closed or self._searching:
+        if self._closed or self._searching or self._importing:
             return
         query = self.search_edit.text().strip()
         if not query:
@@ -329,8 +362,8 @@ class RepoPanel(QFrame):
         self.results.addItem(item)
         try:
             self._executor.submit(self._read_thumb, asset)
-        except RuntimeError:
-            pass
+        except RuntimeError as exc:
+            self.status.setText(f"Thumbnail loader unavailable: {exc}")
 
     @staticmethod
     def _placeholder() -> QPixmap:
@@ -344,7 +377,9 @@ class RepoPanel(QFrame):
         try:
             path = self.manager.thumbnail_path(asset)
             data = Path(path).read_bytes() if path and Path(path).is_file() else None
-        except Exception:
+        except Exception as exc:
+            # Worker thread: report to stderr, never touch widgets here.
+            sys.stderr.write(f"Frame Atelier: thumbnail failed for {asset.id}: {exc}\n")
             data = None
         self.bridge.thumbDone.emit(asset.id, data)
 
@@ -395,8 +430,142 @@ class RepoPanel(QFrame):
 
     def _send_i2v(self):
         assets = self.selected_assets()
-        if assets:
-            self.i2vRequested.emit(assets[0])
+        if not assets:
+            return
+        self.status.setText(f"Preparing {assets[0].title or 'asset'} for I2V…")
+        self.statusMessage.emit(self.status.text())
+        self.i2vRequested.emit(assets[0])
+
+    # -- importers ------------------------------------------------------
+
+    def _import_dir(self) -> Path:
+        provider = self.project_dir_provider
+        if callable(provider):
+            try:
+                root = Path(provider()).expanduser()
+            except Exception as exc:
+                sys.stderr.write(
+                    f"Frame Atelier: import path unavailable ({exc}); using cwd\n")
+                root = Path.cwd()
+        else:
+            root = Path.cwd()
+        return root.parent / "assets" / "imported"
+
+    def _import_auto(self):
+        text = self.import_edit.text().strip().lower()
+        if text.startswith(("http://", "https://")) and "github.com/" not in text:
+            self._import_url()
+        else:
+            self._import_github()
+
+    def _begin_import(self, kind: str):
+        self._importing = True
+        self._import_kind = kind
+        self._generation += 1
+        for widget in (self.github_button, self.url_button, self.search_button):
+            widget.setEnabled(False)
+        self.status.setText("Reading GitHub repository…" if kind == "github"
+                           else "Downloading image…")
+
+    def _finish_import(self, message: str | None = None):
+        self._importing = False
+        for widget in (self.github_button, self.url_button, self.search_button):
+            widget.setEnabled(True)
+        if message:
+            self.status.setText(message)
+            self.statusMessage.emit(message)
+
+    def _import_github(self):
+        if self._closed or self._importing:
+            return
+        spec = self.import_edit.text().strip()
+        if not spec:
+            self.status.setText("Type owner/repo before importing.")
+            return
+        self._begin_import("github")
+        generation = self._generation
+        try:
+            future = self._executor.submit(self.manager.github_assets, spec, 1, 60)
+        except RuntimeError as exc:
+            self._finish_import(f"Import unavailable: {exc}")
+            return
+        future.add_done_callback(
+            lambda done: self.bridge.importDone.emit(done, str(generation)))
+
+    def _import_url(self):
+        if self._closed or self._importing:
+            return
+        url = self.import_edit.text().strip()
+        if not url:
+            self.status.setText("Paste a direct image URL first.")
+            return
+        self._begin_import("url")
+        generation = self._generation
+        destination = self._import_dir()
+        try:
+            future = self._executor.submit(self.manager.import_url, url, destination)
+        except RuntimeError as exc:
+            self._finish_import(f"Import unavailable: {exc}")
+            return
+        future.add_done_callback(
+            lambda done: self.bridge.importDone.emit(done, str(generation)))
+
+    def _import_done(self, future, generation):
+        if self._closed:
+            return
+        try:
+            current = int(generation)
+        except (TypeError, ValueError):
+            current = self._generation
+        if current != self._generation:
+            return
+        kind = self._import_kind
+        try:
+            payload = future.result()
+        except Exception as exc:
+            self._finish_import(f"Import failed: {exc}")
+            return
+        self._finish_import()
+        if kind == "github":
+            assets = list(getattr(payload, "assets", []) or [])
+            errors = getattr(payload, "errors", {}) or {}
+            self.results.clear()
+            self._assets.clear()
+            for asset in assets:
+                self._add_asset(asset)
+            self.load_more.setEnabled(False)
+            text = (f"Imported {len(assets)} image(s) from GitHub" if assets
+                    else "No images found in that repository path")
+            if errors:
+                text += " · " + ", ".join(
+                    f"{name}: {message}" for name, message in errors.items())
+            self._finish_import(text)
+            return
+        asset, path = payload
+        self._add_asset(asset)
+        for index in range(self.results.count()):
+            item = self.results.item(index)
+            if item.data(Qt.ItemDataRole.UserRole) == asset.id:
+                self.results.setCurrentItem(item)
+                break
+        self._finish_import(f"Imported {Path(path).name} to assets/imported")
+
+    def _card_menu(self, pos):
+        item = self.results.itemAt(pos)
+        if item is None:
+            return
+        self.results.setCurrentItem(item)
+        menu = QMenu(self)
+        i2v = menu.addAction("Send to I2V")
+        i2i = menu.addAction("Send to Img2Img")
+        insert = menu.addAction("Insert as Layer")
+        chosen = menu.exec(self.results.viewport().mapToGlobal(pos))
+        if chosen is i2v:
+            self._send_i2v()
+        elif chosen is i2i:
+            self._send_i2i()
+        elif chosen is insert:
+            self._insert()
 
     def _copy_attribution(self):
         assets = self.selected_assets()
@@ -427,8 +596,11 @@ class RepoPanel(QFrame):
         self.search()
 
     def shutdown(self):
+        if self._closed:
+            return
         self._closed = True
         self._searching = False
+        self._importing = False
         self._executor.shutdown(wait=False, cancel_futures=True)
 
     def closeEvent(self, event):

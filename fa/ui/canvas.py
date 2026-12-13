@@ -5,7 +5,8 @@ from __future__ import annotations
 import math
 
 from PySide6.QtCore import QPoint, QPointF, QRect, QRectF, QSize, Qt, Signal
-from PySide6.QtGui import QColor, QFont, QPainter, QPen, QPixmap, QPolygon
+from PySide6.QtGui import (QColor, QFont, QPainter, QPen, QPixmap, QPolygon,
+                           QPolygonF)
 from PySide6.QtWidgets import QWidget
 
 
@@ -114,6 +115,7 @@ class CanvasView(QWidget):
     layerScaled = Signal(str, float)
     layerRotated = Signal(str, float)
     layerSelected = Signal(str)
+    nudgeRequested = Signal(float, float)
     editFinished = Signal()
     zoomChanged = Signal(float)
     filesDropped = Signal(list)
@@ -137,7 +139,7 @@ class CanvasView(QWidget):
         self._start_angle = 0.0
         self._snap = True
         self.guides = {"thirds": False, "center": False, "safe": False}
-        self.setMinimumSize(430, 260)
+        self.setMinimumSize(320, 200)
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setAcceptDrops(True)
@@ -180,7 +182,7 @@ class CanvasView(QWidget):
         self.zoomChanged.emit(self.zoom_percent())
 
     def zoom_percent(self) -> float:
-        if self._pixmap is None:
+        if self._pixmap is None or self._pixmap.isNull():
             return 100.0
         rect = self._image_rect()
         return 100.0 * rect.width() / max(1, self._pixmap.width())
@@ -223,22 +225,50 @@ class CanvasView(QWidget):
     def _active_rect(self) -> QRectF:
         return self._layer_rect(self._layer())
 
+    @staticmethod
+    def _rotate_point(point: QPointF, center: QPointF, degrees: float) -> QPointF:
+        if not degrees:
+            return QPointF(point)
+        radians = math.radians(degrees)
+        cos, sin = math.cos(radians), math.sin(radians)
+        dx, dy = point.x() - center.x(), point.y() - center.y()
+        return QPointF(center.x() + dx * cos - dy * sin,
+                       center.y() + dx * sin + dy * cos)
+
+    def _polygon_for(self, layer) -> QPolygonF:
+        rect = self._layer_rect(layer)
+        if rect.isEmpty():
+            return QPolygonF()
+        angle = float(layer.get("rotation", 0) or 0.0)
+        center = rect.center()
+        corners = (rect.topLeft(), rect.topRight(), rect.bottomRight(), rect.bottomLeft())
+        return QPolygonF([self._rotate_point(corner, center, angle) for corner in corners])
+
+    def _active_polygon(self) -> QPolygonF:
+        layer = self._layer()
+        return self._polygon_for(layer) if layer is not None else QPolygonF()
+
     def _layer_at(self, point):
         if not self._project:
             return None
         for layer in reversed(self._project.get("layers", ())):
             if layer.get("kind") == "group" or not layer.get("visible", True):
                 continue
-            if self._layer_rect(layer).contains(point):
+            polygon = self._polygon_for(layer)
+            if not polygon.isEmpty() and polygon.containsPoint(
+                    point, Qt.FillRule.WindingFill):
                 return layer
         return None
 
-    def _handle_points(self, rect: QRectF):
-        return {
+    def _handle_points(self, rect: QRectF, rotation: float = 0.0):
+        center = rect.center()
+        points = {
             "tl": rect.topLeft(), "tr": rect.topRight(),
             "bl": rect.bottomLeft(), "br": rect.bottomRight(),
             "rotate": QPointF(rect.center().x(), rect.top() - 22),
         }
+        return {name: self._rotate_point(point, center, rotation)
+                for name, point in points.items()}
 
     # -- painting -------------------------------------------------------
 
@@ -276,32 +306,39 @@ class CanvasView(QWidget):
             painter.drawRect(inset)
 
     def _paint_selection(self, painter):
+        layer = self._layer()
         rect = self._active_rect()
-        if rect.isEmpty():
+        polygon = self._active_polygon()
+        if layer is None or rect.isEmpty() or polygon.isEmpty():
             return
         painter.setPen(QPen(QColor("#ffcf76"), 1.5, Qt.PenStyle.DashLine))
         painter.setBrush(Qt.BrushStyle.NoBrush)
-        painter.drawRect(rect)
+        painter.drawPolygon(polygon)
         painter.setBrush(QColor("#10191e"))
         painter.setPen(QPen(QColor("#ffcf76"), 1.5))
-        for point in self._handle_points(rect).values():
+        handles = self._handle_points(rect, float(layer.get("rotation", 0) or 0.0))
+        for point in handles.values():
             painter.drawRect(QRectF(point.x() - self.HANDLE / 2, point.y() - self.HANDLE / 2,
                                     self.HANDLE, self.HANDLE))
-        painter.drawLine(QPointF(rect.center().x(), rect.top()),
-                         QPointF(rect.center().x(), rect.top() - 22))
+        top = QPointF(rect.center().x(), rect.top())
+        center = rect.center()
+        angle = float(layer.get("rotation", 0) or 0.0)
+        painter.drawLine(self._rotate_point(top, center, angle), handles["rotate"])
 
     # -- interaction ----------------------------------------------------
 
     def _hit(self, point: QPointF):
+        layer = self._layer()
         rect = self._active_rect()
-        if rect.isEmpty():
+        polygon = self._active_polygon()
+        if layer is None or rect.isEmpty() or polygon.isEmpty():
             return None
-        handles = self._handle_points(rect)
+        handles = self._handle_points(rect, float(layer.get("rotation", 0) or 0.0))
         for name in ("rotate", "tl", "tr", "bl", "br"):
             handle = handles[name]
             if abs(point.x() - handle.x()) <= 10 and abs(point.y() - handle.y()) <= 10:
                 return name
-        if rect.contains(point):
+        if polygon.containsPoint(point, Qt.FillRule.WindingFill):
             return "move"
         return None
 
@@ -360,7 +397,6 @@ class CanvasView(QWidget):
                 x, y = self._snap_xy(x, y, base)
             self.layerDragged.emit(layer["id"], x, y)
         elif self._mode in ("tl", "tr", "bl", "br"):
-            base = self._image_rect()
             center = self._active_rect().center()
             start_dist = max(1.0, math.hypot(self._start.x() - center.x(), self._start.y() - center.y()))
             dist = math.hypot(point.x() - center.x(), point.y() - center.y())
@@ -387,8 +423,11 @@ class CanvasView(QWidget):
         return x, y
 
     def mouseReleaseEvent(self, event):
-        if self._mode is not None:
-            self._mode = None
+        mode = self._mode
+        self._mode = None
+        # Panning does not change the document, so it must not create an
+        # undo step or trigger an extra render.
+        if mode is not None and mode != "pan":
             self.editFinished.emit()
 
     def wheelEvent(self, event):
@@ -421,6 +460,20 @@ class CanvasView(QWidget):
         if event.key() == Qt.Key.Key_Space and not event.isAutoRepeat():
             self._space = True
             self.setCursor(Qt.CursorShape.OpenHandCursor)
+            return
+        directions = {
+            Qt.Key.Key_Left: (-1.0, 0.0), Qt.Key.Key_Right: (1.0, 0.0),
+            Qt.Key.Key_Up: (0.0, -1.0), Qt.Key.Key_Down: (0.0, 1.0),
+        }
+        if event.key() in directions and self._layer() is not None:
+            base = self._image_rect()
+            if base.isEmpty():
+                return
+            step = 10.0 if event.modifiers() & Qt.KeyboardModifier.ShiftModifier else 1.0
+            dx, dy = directions[event.key()]
+            self.nudgeRequested.emit(dx * step / max(1.0, base.width()),
+                                     dy * step / max(1.0, base.height()))
+            event.accept()
             return
         super().keyPressEvent(event)
 

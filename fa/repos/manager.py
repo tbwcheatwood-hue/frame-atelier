@@ -16,21 +16,28 @@ from .base import (
     USER_AGENT,
     ImageRepoProvider,
     RepoError,
+    _prune_cache,
     asset_filename,
     detect_suffix,
     download_url,
     make_attribution,
 )
+from .internet_archive import InternetArchiveProvider
 from .local_library import LocalLibraryProvider
+from .loc import LibraryOfCongressProvider
+from .met import MetProvider
 from .nasa import NasaProvider
 from .openverse import OpenverseProvider
 from .pixabay import PixabayProvider
 from .pexels import PexelsProvider
+from .smithsonian import SmithsonianProvider
 from .unsplash import UnsplashProvider
 from .wikimedia import WikimediaProvider
 
 CIRCUIT_THRESHOLD = 2
 CIRCUIT_COOLDOWN = 60.0
+MAX_THUMB_FILES = 4000
+MAX_THUMB_BYTES = 512 * 1024 * 1024
 
 
 class RepoManager:
@@ -58,6 +65,10 @@ class RepoManager:
             WikimediaProvider(settings, timeout=self.timeout),
             OpenverseProvider(settings, timeout=self.timeout),
             NasaProvider(settings, timeout=self.timeout),
+            LibraryOfCongressProvider(settings, timeout=self.timeout),
+            MetProvider(settings, timeout=self.timeout),
+            InternetArchiveProvider(settings, timeout=self.timeout),
+            SmithsonianProvider(settings, timeout=self.timeout),
             LocalLibraryProvider(settings, timeout=self.timeout),
             UnsplashProvider(settings, timeout=self.timeout),
             PexelsProvider(settings, timeout=self.timeout),
@@ -238,6 +249,45 @@ class RepoManager:
                             subdir: str = "assets/imported") -> Path:
         return self.download(asset, Path(project_dir) / subdir)
 
+    # -- importers --------------------------------------------------------
+    def _import_provider(self, kind: str):
+        if kind == "github":
+            from .github_repo import GitHubRepoProvider
+            return GitHubRepoProvider(self.settings, timeout=self.timeout)
+        from .direct_url import DirectUrlProvider
+        return DirectUrlProvider(self.settings, timeout=self.timeout)
+
+    def _guard_import(self, kind: str) -> None:
+        if self._breaker_open(kind):
+            raise RepoError(
+                f"{kind} import is cooling down after repeated failures; try again shortly.")
+
+    def github_assets(self, spec: str, page: int = 1,
+                      per_page: int = 60) -> RepoSearchResult:
+        """List image files in a GitHub repository tree."""
+        self._guard_import("github")
+        provider = self._import_provider("github")
+        try:
+            result = provider.search(spec, page=page, per_page=max(1, int(per_page)))
+        except Exception:
+            self._record_failure("github")
+            raise
+        self._record_success("github")
+        return result
+
+    def import_url(self, url: str, dest_dir) -> tuple[RemoteAsset, Path]:
+        """Validate and download one direct image URL."""
+        self._guard_import("url")
+        provider = self._import_provider("url")
+        try:
+            asset = provider.inspect(url)
+            path = provider.download(asset, Path(dest_dir))
+        except Exception:
+            self._record_failure("url")
+            raise
+        self._record_success("url")
+        return asset, Path(path)
+
     def attribution(self, asset: RemoteAsset) -> str:
         if asset.attribution:
             return asset.attribution
@@ -274,6 +324,7 @@ class RepoManager:
         if not url or not url.startswith(("http://", "https://")):
             return None
         self.cache_dir.mkdir(parents=True, exist_ok=True)
+        _prune_cache(self.cache_dir)
         suffix = detect_suffix(url, ".jpg")
         key = hashlib.sha1(url.split("?")[0].encode("utf-8")).hexdigest()
         target = self.cache_dir / f"thumb-{key}{suffix}"

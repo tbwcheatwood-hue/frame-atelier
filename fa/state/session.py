@@ -41,6 +41,10 @@ class StudioSession:
 
     def edit(self, new_state: dict[str, Any], label: str = "edit") -> dict[str, Any]:
         snapshot = copy.deepcopy(new_state)
+        if snapshot == self.project:
+            # Repeated drag events that do not change the document must not
+            # push hundreds of identical undo steps.
+            return self.project
         self.history.commit(snapshot, label)
         self.project = snapshot
         self.dirty = snapshot != self._saved_state
@@ -68,11 +72,14 @@ class StudioSession:
         return True
 
     def mark_saved(self, path=None) -> None:
+        previous = self.path
         if path is not None:
             self.path = Path(path)
         self._saved_state = copy.deepcopy(self.project)
         self.dirty = False
         self.autosave.discard(self.path)
+        if previous is not None and previous != self.path:
+            self.autosave.discard(previous)
 
     def note_autosave(self, now=None) -> Path | None:
         if not self.dirty or self.autosave is None:

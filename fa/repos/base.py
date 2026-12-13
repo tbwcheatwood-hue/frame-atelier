@@ -19,10 +19,21 @@ from fa.contracts import RemoteAsset, RepoSearchResult
 
 USER_AGENT = "FrameAtelier/0.2 (+https://github.com/tbwcheatwood-hue/frame-atelier)"
 IMAGE_SUFFIXES = (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff", ".gif")
+MAX_JSON_BYTES = 16 * 1024 * 1024
+MAX_DOWNLOAD_BYTES = 256 * 1024 * 1024
 
 
 class RepoError(RuntimeError):
     """A repository request failed or returned an unusable response."""
+
+
+def validate_url(url: str) -> str:
+    """Allow only absolute http(s) URLs into the network helpers."""
+    text = str(url or "").strip()
+    parsed = urllib.parse.urlparse(text)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise RepoError(f"Only http:// and https:// URLs are allowed, got: {text[:120] or 'empty'}")
+    return text
 
 
 def _request_headers(extra: dict[str, str] | None = None) -> dict[str, str]:
@@ -48,27 +59,35 @@ def http_json(url: str, data: bytes | None = None,
     HTTP error responses are returned with their body so a provider can show
     the server message. Connection failures raise :class:`RepoError`.
     """
+    url = validate_url(url)
     request = urllib.request.Request(
         url, data=data, headers=_request_headers(headers),
         method=method or ("POST" if data is not None else "GET"))
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
-            raw = response.read()
-            return int(response.status), _parse_json(raw), raw
+            status = int(response.status)
+            raw = response.read(MAX_JSON_BYTES + 1)
     except urllib.error.HTTPError as exc:
-        raw = exc.read()
+        raw = exc.read(MAX_JSON_BYTES + 1)
         return int(exc.code), _parse_json(raw), raw
     except (urllib.error.URLError, OSError, TimeoutError) as exc:
         reason = getattr(exc, "reason", exc)
         raise RepoError(f"Cannot reach {url}: {reason}") from exc
+    if len(raw) > MAX_JSON_BYTES:
+        raise RepoError(f"Response from {url} is too large")
+    return status, _parse_json(raw), raw
 
 
 def http_bytes(url: str, timeout: float = 30,
                headers: dict[str, str] | None = None) -> bytes:
+    url = validate_url(url)
     request = urllib.request.Request(url, headers=_request_headers(headers))
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
-            return response.read()
+            raw = response.read(MAX_DOWNLOAD_BYTES + 1)
+            if len(raw) > MAX_DOWNLOAD_BYTES:
+                raise RepoError(f"Response from {url} is too large")
+            return raw
     except urllib.error.HTTPError as exc:
         raise RepoError(f"{url} returned HTTP {exc.code}") from exc
     except (urllib.error.URLError, OSError, TimeoutError) as exc:
@@ -77,13 +96,16 @@ def http_bytes(url: str, timeout: float = 30,
 
 
 def download_url(url: str, dest, timeout: float = 60,
-                 headers: dict[str, str] | None = None) -> Path:
+                 headers: dict[str, str] | None = None,
+                 max_bytes: int = MAX_DOWNLOAD_BYTES) -> Path:
+    url = validate_url(url)
     destination = Path(dest)
     destination.parent.mkdir(parents=True, exist_ok=True)
     request = urllib.request.Request(url, headers=_request_headers(headers))
     fd, temp = tempfile.mkstemp(prefix=f".{destination.name}.", suffix=".part",
                                 dir=destination.parent)
     os.close(fd)
+    written = 0
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response, \
                 open(temp, "wb") as stream:
@@ -91,6 +113,10 @@ def download_url(url: str, dest, timeout: float = 60,
                 chunk = response.read(256 * 1024)
                 if not chunk:
                     break
+                written += len(chunk)
+                if written > max_bytes:
+                    raise RepoError(
+                        f"Download from {url} is larger than {max_bytes // (1024 * 1024)} MB")
                 stream.write(chunk)
         if Path(temp).stat().st_size == 0:
             raise RepoError(f"Empty download from {url}")
@@ -106,6 +132,43 @@ def download_url(url: str, dest, timeout: float = 60,
         except OSError:
             pass
     return destination
+
+
+THUMB_CACHE_FILES = 4000
+THUMB_CACHE_BYTES = 512 * 1024 * 1024
+
+
+def _prune_cache(directory: Path, max_files: int = THUMB_CACHE_FILES,
+                 max_bytes: int = THUMB_CACHE_BYTES) -> None:
+    """Keep a thumbnail directory bounded by file count and total size."""
+    try:
+        entries = [path for path in directory.iterdir() if path.is_file()]
+    except OSError:
+        return
+    if not entries:
+        return
+    files = []
+    total = 0
+    for path in entries:
+        try:
+            stat = path.stat()
+        except OSError:
+            continue
+        files.append((stat.st_mtime, stat.st_size, path))
+        total += stat.st_size
+    count = len(files)
+    if count <= max_files and total <= max_bytes:
+        return
+    files.sort()
+    for _, size, path in files:
+        if count <= max_files and total <= max_bytes:
+            break
+        try:
+            path.unlink()
+        except OSError:
+            continue
+        count -= 1
+        total -= size
 
 
 def strip_html(value: Any) -> str:
@@ -252,9 +315,12 @@ class ImageRepoProvider:
             return None
         suffix = _url_suffix(url) or ".jpg"
         key = hashlib.sha1(url.encode("utf-8")).hexdigest()[:20]
-        target = self.cache_dir / "thumbs" / f"{key}{suffix}"
+        directory = self.cache_dir / "thumbs"
+        target = directory / f"{key}{suffix}"
         if target.is_file() and target.stat().st_size:
             return target
+        directory.mkdir(parents=True, exist_ok=True)
+        _prune_cache(directory)
         try:
             return download_url(url, target, timeout=max(self.timeout * 4, 20),
                                 headers={"User-Agent": USER_AGENT})

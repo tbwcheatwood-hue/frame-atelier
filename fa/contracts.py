@@ -10,6 +10,7 @@ is safe to load at startup (optional ML packages stay behind lazy imports in
 from __future__ import annotations
 
 import dataclasses
+import math
 import time
 from typing import Any, Callable
 
@@ -23,12 +24,14 @@ LAYER_KINDS = ("image", "text", "video", "group")
 BLEND_MODES = ("normal", "multiply", "screen", "overlay", "soft_light", "add")
 LOOP_MODES = ("loop", "pingpong", "once")
 GEN_MODES = ("t2i", "i2i", "t2v", "i2v")
-REPO_SOURCES = ("wikimedia", "openverse", "nasa", "local",
-                "unsplash", "pexels", "pixabay")
+REPO_SOURCES = ("wikimedia", "openverse", "nasa", "loc", "met", "archive",
+                "smithsonian", "local", "unsplash", "pexels", "pixabay")
 REPO_LABELS = {
     "wikimedia": "Wikimedia", "openverse": "Openverse", "nasa": "NASA",
-    "local": "Local Library", "unsplash": "Unsplash", "pexels": "Pexels",
-    "pixabay": "Pixabay",
+    "loc": "Library of Congress", "met": "The Met", "archive": "Internet Archive",
+    "smithsonian": "Smithsonian", "local": "Local Library",
+    "unsplash": "Unsplash", "pexels": "Pexels", "pixabay": "Pixabay",
+    "github": "GitHub Repo", "url": "Direct URL",
 }
 ORIENTATIONS = ("all", "landscape", "portrait", "square")
 LICENSE_FILTERS = ("all", "public_domain", "cc", "commercial", "unknown")
@@ -92,17 +95,36 @@ def aspect_size(preset: str, long_edge: int) -> tuple[int, int]:
     return max(2, width), max(2, height)
 
 
+def _finite_float(value: Any, default: float) -> float:
+    """Coerce a JSON value to a finite float, else return ``default``."""
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return number if math.isfinite(number) else default
+
+
 def default_effects() -> dict[str, Any]:
-    return {"blur": 0.0, "exposure": 0.0, "tint": [1.0, 1.0, 1.0], "shadow": 0.0, "glow": 0.0}
+    out = dict(EFFECT_DEFAULTS)
+    out["tint"] = list(EFFECT_DEFAULTS["tint"])
+    return out
 
 
 def normalize_effects(value: Any) -> dict[str, Any]:
-    """Merge an arbitrary effects mapping onto the known defaults."""
+    """Merge an arbitrary effects mapping onto the known defaults.
+
+    Values are coerced here so a hand-edited or legacy document cannot crash
+    the renderer with a string, ``null`` or a NaN where a number is required.
+    """
     out = default_effects()
-    if isinstance(value, dict):
-        for key, default in EFFECT_DEFAULTS.items():
-            if key in value:
-                out[key] = value[key]
+    if not isinstance(value, dict):
+        return out
+    for key in ("blur", "exposure", "shadow", "glow"):
+        if key in value:
+            out[key] = _finite_float(value[key], out[key])
+    tint = value.get("tint")
+    if isinstance(tint, (list, tuple)) and len(tint) == 3:
+        out["tint"] = [_finite_float(channel, 1.0) for channel in tint]
     return out
 
 
@@ -151,8 +173,11 @@ def normalize_project(project: dict[str, Any]) -> dict[str, Any]:
     except (TypeError, ValueError):
         existing = SCHEMA_VERSION
     out["schema_version"] = max(existing, SCHEMA_VERSION)
-    out.setdefault("generation_defaults", {})
-    out["layers"] = [normalize_layer(layer) for layer in project.get("layers", [])]
+    defaults = project.get("generation_defaults")
+    out["generation_defaults"] = dict(defaults) if isinstance(defaults, dict) else {}
+    layers = project.get("layers")
+    out["layers"] = ([normalize_layer(layer) for layer in layers]
+                     if isinstance(layers, (list, tuple)) else [])
     return out
 
 
@@ -439,9 +464,5 @@ class History:
         return len(self._undo)
 
 
-# ---------------------------------------------------------------------------
-# GUI callback contracts.  ``fa.gen``, ``fa.repos``, ``fa.llm`` and
-# ``fa.state`` never import Qt.
-# ---------------------------------------------------------------------------
-
-OnChange = Callable[[Any], None]
+# ``fa.gen``, ``fa.repos``, ``fa.llm`` and ``fa.state`` never import Qt: they
+# report progress through plain callables passed in by the caller.

@@ -10,16 +10,25 @@ from __future__ import annotations
 
 import base64
 import binascii
+import contextlib
 import json
+import logging
+import os
 import random
-import shutil
+import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any
 
 from fa.contracts import GenRequest, GenResult, GenSettings, ProgressCallback
+
+log = logging.getLogger(__name__)
+
+MAX_RESPONSE_BYTES = 32 * 1024 * 1024
+MAX_MEDIA_BYTES = 256 * 1024 * 1024
 
 
 class BackendError(RuntimeError):
@@ -52,6 +61,10 @@ class GenerationBackend:
     def free_vram(self, settings: GenSettings | None = None) -> None:
         return None
 
+    def list_checkpoints(self, settings: GenSettings | None = None) -> list[str]:
+        """Return model names the backend offers, or an empty list."""
+        return []
+
     def _cancelled(self, cancel: Any) -> bool:
         if cancel is None:
             return False
@@ -66,12 +79,23 @@ def _empty_cuda_cache() -> None:
     """Best-effort VRAM release; torch is optional and imported lazily."""
     try:
         import torch  # noqa: F401
-    except Exception:
+    except ImportError:
         return
     try:
-        torch.cuda.empty_cache()
-    except Exception:
-        pass
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except (RuntimeError, OSError) as exc:
+        log.debug("Could not release the CUDA cache: %s", exc)
+
+
+def validate_http_url(url: str) -> str:
+    """Return a URL that is safe to send to an HTTP client."""
+    text = str(url or "").strip()
+    parsed = urllib.parse.urlparse(text)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise BackendError(
+            f"Only http:// and https:// URLs are supported, got: {text[:120] or 'empty'}")
+    return text
 
 
 def resolve_output_dir(path: Any = None) -> Path:
@@ -124,12 +148,14 @@ def output_filename(outdir: Any, mode: str, job_id: str, ext: str = ".png",
 
 def http_request(url: str, data: bytes | None = None,
                  headers: dict[str, str] | None = None, timeout: float = 15,
-                 method: str | None = None) -> tuple[int, bytes]:
+                 method: str | None = None,
+                 max_bytes: int = MAX_RESPONSE_BYTES) -> tuple[int, bytes]:
     """Send one HTTP request and return ``(status, body)``.
 
     HTTP error responses are returned instead of raised so a backend can show
     the server's own message.  Connection failures raise :class:`BackendError`.
     """
+    url = validate_http_url(url)
     hdrs = dict(headers or {})
     req = urllib.request.Request(
         url, data=data, headers=hdrs,
@@ -137,13 +163,18 @@ def http_request(url: str, data: bytes | None = None,
     )
     try:
         with urllib.request.urlopen(req, timeout=timeout) as response:
-            return int(response.status), response.read()
+            status = int(response.status)
+            raw = response.read(max_bytes + 1)
     except urllib.error.HTTPError as exc:
-        return int(exc.code), exc.read()
+        return int(exc.code), exc.read(max_bytes + 1)
     except urllib.error.URLError as exc:
         raise BackendError(f"Cannot reach {url}: {exc.reason}") from exc
     except OSError as exc:
         raise BackendError(f"Cannot reach {url}: {exc}") from exc
+    if len(raw) > max_bytes:
+        raise BackendError(
+            f"Response from {url} is larger than {max_bytes // (1024 * 1024)} MB")
+    return status, raw
 
 
 def http_json(url: str, payload: Any = None, headers: dict[str, str] | None = None,
@@ -163,15 +194,37 @@ def http_json(url: str, payload: Any = None, headers: dict[str, str] | None = No
     return status, parsed, raw
 
 
-def download_url(url: str, path: Any, timeout: float = 120) -> Path:
+def download_url(url: str, path: Any, timeout: float = 120,
+                 max_bytes: int = MAX_MEDIA_BYTES) -> Path:
+    """Download to ``path`` atomically with a hard size limit."""
+    url = validate_http_url(url)
     dest = Path(path)
     dest.parent.mkdir(parents=True, exist_ok=True)
     request = urllib.request.Request(url, headers={"User-Agent": "FrameAtelier/0.1"})
+    fd, temp = tempfile.mkstemp(prefix=f".{dest.name}.", suffix=".part",
+                                dir=dest.parent)
+    os.close(fd)
+    written = 0
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response, dest.open("wb") as out:
-            shutil.copyfileobj(response, out)
+        with urllib.request.urlopen(request, timeout=timeout) as response, \
+                open(temp, "wb") as out:
+            while True:
+                chunk = response.read(256 * 1024)
+                if not chunk:
+                    break
+                written += len(chunk)
+                if written > max_bytes:
+                    raise BackendError(
+                        f"Download from {url} is larger than {max_bytes // (1024 * 1024)} MB")
+                out.write(chunk)
+        if written == 0:
+            raise BackendError(f"Download from {url} was empty")
+        os.replace(temp, dest)
     except (urllib.error.URLError, OSError) as exc:
         raise BackendError(f"Could not download {url}: {exc}") from exc
+    finally:
+        with contextlib.suppress(OSError):
+            os.unlink(temp)
     return dest
 
 
@@ -183,6 +236,9 @@ def save_base64(data: str, outdir: Any, mode: str, job_id: str, ext: str = ".png
         raw = base64.b64decode(data)
     except (ValueError, binascii.Error) as exc:
         raise BackendError(f"Backend returned invalid base64 media: {exc}") from exc
+    if len(raw) > MAX_MEDIA_BYTES:
+        raise BackendError(
+            f"Backend returned media larger than {MAX_MEDIA_BYTES // (1024 * 1024)} MB")
     path = output_filename(outdir, mode, job_id, ext, index=index)
     path.write_bytes(raw)
     return path

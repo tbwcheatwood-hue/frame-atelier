@@ -9,7 +9,11 @@ plain ``/history`` poll as the fallback.
 from __future__ import annotations
 
 import json
+import logging
+import mimetypes
+import os
 import re
+import tempfile
 import threading
 import time
 import urllib.parse
@@ -33,6 +37,9 @@ from .base import (
 
 WORKFLOW_DIR = Path(__file__).resolve().parent / "workflows"
 DEFAULT_MODEL = "v1-5-pruned-emaonly.safetensors"
+MAX_PREVIEW_BYTES = 8 * 1024 * 1024
+
+log = logging.getLogger(__name__)
 
 _PLACEHOLDER = re.compile(r"%([A-Za-z_][A-Za-z0-9_]*)%")
 
@@ -93,6 +100,59 @@ def _short(raw: bytes, limit: int = 400) -> str:
     return text[:limit] if text else "no response body"
 
 
+def _is_link(value: Any) -> bool:
+    """True for an API-format link such as ``["4", 0]``."""
+    return (isinstance(value, list) and len(value) == 2
+            and isinstance(value[0], str) and isinstance(value[1], int))
+
+
+def _sanitize_graph(value: Any) -> dict[str, Any]:
+    """Keep only API-format nodes, dropping UI wrappers and comments."""
+    if not isinstance(value, dict):
+        return {}
+    graph: dict[str, Any] = {}
+    for key, node in value.items():
+        if not isinstance(node, dict):
+            continue
+        class_type = node.get("class_type")
+        inputs = node.get("inputs")
+        if not class_type or not isinstance(inputs, dict):
+            continue
+        graph[str(key)] = {"class_type": str(class_type), "inputs": inputs}
+    return graph
+
+
+def _normalize_graph(graph: dict[str, Any]) -> None:
+    """Coerce sampler and latent values to types and defaults ComfyUI accepts."""
+    for node in graph.values():
+        class_type = node.get("class_type")
+        inputs = node.get("inputs")
+        if class_type in ("KSampler", "KSamplerAdvanced"):
+            if not _is_link(inputs.get("seed")):
+                inputs["seed"] = _clamp_int(inputs.get("seed"), 0, 2 ** 32 - 1, 0)
+            if not _is_link(inputs.get("steps")):
+                inputs["steps"] = _clamp_int(inputs.get("steps"), 1, 150, 20)
+            if not _is_link(inputs.get("cfg")):
+                inputs["cfg"] = _clamp_float(inputs.get("cfg"), 0.0, 30.0, 7.0)
+            if not _is_link(inputs.get("denoise")):
+                inputs["denoise"] = _clamp_float(inputs.get("denoise"), 0.0, 1.0, 1.0)
+            for key, default in (("sampler_name", "euler"), ("scheduler", "normal")):
+                value = inputs.get(key)
+                if _is_link(value):
+                    continue
+                text = str(value).strip() if value is not None else ""
+                inputs[key] = text or default
+        elif class_type == "EmptyLatentImage":
+            for key, default in (("width", 1024), ("height", 1024)):
+                value = inputs.get(key)
+                if _is_link(value):
+                    continue
+                size = _clamp_int(value, 64, 4096, default)
+                inputs[key] = max(64, size // 8 * 8)
+            if not _is_link(inputs.get("batch_size")):
+                inputs["batch_size"] = _clamp_int(inputs.get("batch_size"), 1, 16, 1)
+
+
 class ComfyUIBackend(GenerationBackend):
     name = "comfyui"
 
@@ -108,14 +168,94 @@ class ComfyUIBackend(GenerationBackend):
     def _base(self, settings: GenSettings | None = None) -> str:
         settings = settings or self.settings
         host = (settings.host or self.host or "127.0.0.1").strip()
+        if "://" in host:
+            parsed = urllib.parse.urlparse(host)
+            host = parsed.hostname or "127.0.0.1"
+        host = host.strip().strip("/")
         try:
             port = int(settings.port or self.port or 8188)
         except (TypeError, ValueError):
             port = 8188
-        return f"http://{host}:{port}"
+        if not 0 < port < 65536:
+            port = 8188
+        return f"http://{host or '127.0.0.1'}:{port}"
 
     def available(self) -> bool:
         return True
+
+    # -- model and node discovery ----------------------------------------
+    def object_info(self, class_type: str | None = None,
+                    settings: GenSettings | None = None) -> dict[str, Any]:
+        """Return ComfyUI's node definitions, or ``{}`` when unavailable."""
+        base = self._base(settings)
+        url = base + "/object_info"
+        if class_type:
+            url += "/" + urllib.parse.quote(str(class_type))
+        try:
+            status, raw = http_request(url, timeout=8)
+        except BackendError:
+            return {}
+        if status != 200:
+            return {}
+        try:
+            payload = json.loads(raw.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            return {}
+        return payload if isinstance(payload, dict) else {}
+
+    def _checkpoint_list(self, settings: GenSettings | None = None) -> list[str] | None:
+        """Return installed checkpoints, or ``None`` when ComfyUI cannot say."""
+        base = self._base(settings)
+        try:
+            status, raw = http_request(base + "/models/checkpoints", timeout=5)
+        except BackendError:
+            status, raw = 0, b""
+        if status == 200:
+            try:
+                payload = json.loads(raw.decode("utf-8"))
+            except (ValueError, UnicodeDecodeError):
+                payload = None
+            if isinstance(payload, list):
+                return [str(item).strip() for item in payload if str(item).strip()]
+        info = self.object_info("CheckpointLoaderSimple", settings)
+        required = ((info.get("CheckpointLoaderSimple") or {}).get("input") or {}) \
+            .get("required") or {}
+        entry = required.get("ckpt_name")
+        if isinstance(entry, (list, tuple)) and entry and isinstance(entry[0], list):
+            return [str(item).strip() for item in entry[0] if str(item).strip()]
+        return None
+
+    def list_checkpoints(self, settings: GenSettings | None = None) -> list[str]:
+        return self._checkpoint_list(settings) or []
+
+    def missing_nodes(self, graph: dict[str, Any],
+                      settings: GenSettings | None = None) -> list[str]:
+        """Return class types this ComfyUI install does not expose."""
+        info = self.object_info(None, settings)
+        if not info:
+            return []
+        used = sorted({str(node.get("class_type")) for node in graph.values()
+                       if isinstance(node, dict) and node.get("class_type")})
+        return [name for name in used if name not in info]
+
+    def _resolve_checkpoint(self, graph: dict[str, Any],
+                            settings: GenSettings | None = None) -> str | None:
+        """Point every checkpoint loader at an installed checkpoint."""
+        nodes = [node for node in graph.values()
+                 if isinstance(node, dict) and node.get("class_type") == "CheckpointLoaderSimple"]
+        if not nodes:
+            return None
+        available = self._checkpoint_list(settings)
+        if available is None:
+            return None
+        if not available:
+            raise BackendError("No checkpoints installed in ComfyUI/models/checkpoints")
+        current = str((nodes[0].get("inputs") or {}).get("ckpt_name") or "").strip()
+        chosen = current if current in available else available[0]
+        for node in nodes:
+            inputs = node.setdefault("inputs", {})
+            inputs["ckpt_name"] = chosen
+        return chosen
 
     def test_connection(self, settings: GenSettings | None = None) -> tuple[bool, str]:
         base = self._base(settings)
@@ -230,6 +370,12 @@ class ComfyUIBackend(GenerationBackend):
         graph = _strip_comments(substitute(template, context))
         if not isinstance(graph, dict) or not graph:
             raise BackendError("The ComfyUI workflow is empty.")
+        graph = _sanitize_graph(graph)
+        if not graph:
+            raise BackendError(
+                "The ComfyUI workflow has no API-format nodes; "
+                "each node needs class_type and inputs.")
+        _normalize_graph(graph)
         return graph, context, source
 
     def build_graph(self, request: GenRequest, settings: GenSettings | None = None,
@@ -243,22 +389,56 @@ class ComfyUIBackend(GenerationBackend):
                         init_image: bytes | str | None = None):
         return self.build_workflow(request, settings, init_image)
 
+    def upload_image(self, local_path, subfolder: str = "", overwrite: bool = True,
+                     settings: GenSettings | None = None) -> str:
+        """Upload one prepared image file and return ComfyUI's stored name."""
+        path = Path(str(local_path)).expanduser()
+        if not path.is_file():
+            raise BackendError(f"Source image not found: {path}")
+        try:
+            data = path.read_bytes()
+        except OSError as exc:
+            raise BackendError(f"Could not read the source image {path}: {exc}") from exc
+        suffix = path.suffix.lower()
+        if suffix not in (".png", ".jpg", ".jpeg", ".webp"):
+            suffix = ".png"
+        return self._upload_bytes(data, settings or self.settings,
+                                  subfolder=subfolder, overwrite=overwrite,
+                                  suffix=suffix)
+
     def _upload_image(self, data: bytes, settings: GenSettings) -> str:
+        return self._upload_bytes(data, settings)
+
+    def _upload_bytes(self, data: bytes, settings: GenSettings,
+                      subfolder: str = "", overwrite: bool = True,
+                      suffix: str = ".png") -> str:
         if not data:
             raise BackendError("The source image is empty.")
         base = self._base(settings)
         boundary = "----frameatelier" + uuid.uuid4().hex
-        filename = f"frame-atelier-init-{uuid.uuid4().hex[:10]}.png"
+        filename = f"frame-atelier-init-{uuid.uuid4().hex[:10]}{suffix}"
+        content_type = mimetypes.guess_type("image" + suffix)[0] or "image/png"
         body = bytearray()
         body += f"--{boundary}\r\n".encode()
         body += (
             f'Content-Disposition: form-data; name="image"; filename="{filename}"\r\n'
-            "Content-Type: image/png\r\n\r\n"
+            f"Content-Type: {content_type}\r\n\r\n"
         ).encode()
         body += data
         body += b"\r\n"
+        clean_subfolder = str(subfolder or "").strip().strip("/")
+        if ".." in clean_subfolder:
+            raise BackendError("ComfyUI upload subfolder must not contain '..'")
+        if clean_subfolder:
+            body += f"--{boundary}\r\n".encode()
+            body += b'Content-Disposition: form-data; name="subfolder"\r\n\r\n'
+            body += clean_subfolder.encode("utf-8")
+            body += b"\r\n"
         body += f"--{boundary}\r\n".encode()
-        body += b'Content-Disposition: form-data; name="overwrite"\r\n\r\ntrue\r\n'
+        body += (
+            b'Content-Disposition: form-data; name="overwrite"\r\n\r\n'
+            + (b"true" if overwrite else b"false") + b"\r\n"
+        )
         body += f"--{boundary}--\r\n".encode()
         status, raw = http_request(
             base + "/upload/image",
@@ -267,7 +447,8 @@ class ComfyUIBackend(GenerationBackend):
             timeout=60,
         )
         if status != 200:
-            raise BackendError(f"ComfyUI rejected the source image (HTTP {status}): {_short(raw)}")
+            raise BackendError(
+                f"ComfyUI rejected the source image (HTTP {status}): {_short(raw)}")
         try:
             payload = json.loads(raw.decode("utf-8"))
         except (ValueError, UnicodeDecodeError) as exc:
@@ -334,8 +515,8 @@ class ComfyUIBackend(GenerationBackend):
             finally:
                 try:
                     ws.close()
-                except Exception:
-                    pass
+                except Exception as exc:
+                    log.debug("ComfyUI websocket close failed: %s", exc)
 
         thread = threading.Thread(target=run, daemon=True, name=f"comfy-ws-{client_id[:8]}")
         thread.start()
@@ -344,7 +525,7 @@ class ComfyUIBackend(GenerationBackend):
     @staticmethod
     def _save_preview(message: bytes, outdir: Path, job_id: str) -> str | None:
         # ComfyUI binary preview frame: 4 byte event type, 4 byte format, image.
-        if len(message) < 9:
+        if len(message) < 9 or len(message) > MAX_PREVIEW_BYTES:
             return None
         kind = int.from_bytes(message[0:4], "big")
         if kind != 1:  # 1 = preview image
@@ -352,10 +533,19 @@ class ComfyUIBackend(GenerationBackend):
         fmt = int.from_bytes(message[4:8], "big")
         ext = ".jpg" if fmt == 1 else ".png"
         path = outdir / f"preview_{job_id[:10]}{ext}"
+        fd, temp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".part", dir=outdir)
         try:
-            path.write_bytes(message[8:])
-        except OSError:
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(message[8:])
+            os.replace(temp, path)
+        except OSError as exc:
+            log.debug("Could not write the ComfyUI preview: %s", exc)
             return None
+        finally:
+            try:
+                os.unlink(temp)
+            except OSError:
+                pass
         return str(path)
 
     # -- execution --------------------------------------------------------
@@ -400,6 +590,49 @@ class ComfyUIBackend(GenerationBackend):
             paths.append(str(dest))
         return paths
 
+    @staticmethod
+    def describe_prompt_error(raw: bytes) -> str:
+        """Turn a rejected ``/prompt`` body into exact node and field details."""
+        try:
+            payload = json.loads(raw.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            return _short(raw)
+        if not isinstance(payload, dict):
+            return _short(raw)
+        lines: list[str] = []
+        error = payload.get("error")
+        if isinstance(error, dict):
+            message = str(error.get("message") or "").strip()
+            details = str(error.get("details") or "").strip()
+            if message:
+                lines.append(message)
+            if details:
+                lines.append(details)
+        elif error:
+            lines.append(str(error))
+        node_errors = payload.get("node_errors")
+        if isinstance(node_errors, dict):
+            for node_id, entry in node_errors.items():
+                entry = entry if isinstance(entry, dict) else {}
+                class_type = str(entry.get("class_type") or "node")
+                for item in entry.get("errors") or []:
+                    if not isinstance(item, dict):
+                        continue
+                    extra = item.get("extra_info") or {}
+                    field_name = extra.get("input_name") or item.get("parameter") or ""
+                    detail = str(item.get("message") or item.get("type") or "invalid input").strip()
+                    text = f"Node {node_id} ({class_type})"
+                    if field_name:
+                        text += f" field '{field_name}'"
+                    text += f": {detail}"
+                    if extra.get("received_value") is not None:
+                        text += f" (received {extra['received_value']!r})"
+                    more = str(item.get("details") or "").strip()
+                    if more:
+                        text += f" — {more}"
+                    lines.append(text)
+        return "\n".join(line for line in lines if line) or _short(raw)
+
     def generate(self, request: GenRequest, settings: GenSettings | None = None,
                  progress=None, cancel=None) -> GenResult:
         settings = settings or self.settings
@@ -408,6 +641,18 @@ class ComfyUIBackend(GenerationBackend):
         check_cancel(cancel)
         base = self._base(settings)
         graph, context, source = self.build_workflow(request, settings, request.init_image)
+        checkpoint = self._resolve_checkpoint(graph, settings)
+        if checkpoint:
+            context["model"] = checkpoint
+        builtin = WORKFLOW_DIR / f"{request.mode}.json"
+        custom = source == "inline" or Path(source).resolve() != builtin.resolve()
+        if request.mode in ("t2v", "i2v") or custom:
+            missing = self.missing_nodes(graph, settings)
+            if missing:
+                raise BackendError(
+                    "ComfyUI cannot run this workflow. These nodes are not installed: "
+                    + ", ".join(missing)
+                    + ". Install the matching custom node pack and restart ComfyUI.")
         total = context["steps"] if request.mode in ("t2i", "i2i") else context["frames"]
         emit(progress, progress=0.02, step=0, total_steps=total,
              message=f"Submitting {request.mode} workflow")
@@ -415,14 +660,18 @@ class ComfyUIBackend(GenerationBackend):
         payload = json.dumps({"prompt": graph, "client_id": client_id}).encode("utf-8")
         status, raw = http_request(base + "/prompt", payload,
                                    {"Content-Type": "application/json"}, timeout=30)
+        check_cancel(cancel)
         if status != 200:
-            raise BackendError(f"ComfyUI rejected the workflow (HTTP {status}): {_short(raw)}")
+            raise BackendError(
+                f"ComfyUI rejected the workflow (HTTP {status}): "
+                f"{self.describe_prompt_error(raw)}")
         try:
             submitted = json.loads(raw.decode("utf-8"))
         except (ValueError, UnicodeDecodeError) as exc:
             raise BackendError(f"ComfyUI returned invalid prompt JSON: {exc}") from exc
         if submitted.get("node_errors"):
-            raise BackendError(f"ComfyUI workflow error: {json.dumps(submitted['node_errors'])[:400]}")
+            raise BackendError(
+                "ComfyUI workflow error: " + self.describe_prompt_error(raw))
         prompt_id = submitted.get("prompt_id")
         if not prompt_id:
             raise BackendError("ComfyUI did not return a prompt ID.")
@@ -441,6 +690,8 @@ class ComfyUIBackend(GenerationBackend):
                 except BackendError:
                     self._interrupt(settings)
                     raise
+                if state.get("error"):
+                    break
                 status, raw = http_request(
                     base + f"/history/{urllib.parse.quote(str(prompt_id))}", timeout=10)
                 if status == 200:

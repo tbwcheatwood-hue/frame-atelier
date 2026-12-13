@@ -4,8 +4,8 @@ from __future__ import annotations
 
 from PySide6.QtWidgets import (QCheckBox, QDialog, QDialogButtonBox, QDoubleSpinBox,
                                QFileDialog, QFormLayout, QHBoxLayout, QLabel, QLineEdit,
-                               QListWidget, QPushButton, QSpinBox, QTabWidget, QVBoxLayout,
-                               QWidget)
+                               QListWidget, QMessageBox, QPushButton, QSpinBox, QTabWidget,
+                               QVBoxLayout, QWidget)
 
 from fa.config import AppConfig
 from fa.contracts import LLMConfig
@@ -62,14 +62,22 @@ class SettingsDialog(QDialog):
         self.unsplash_key = QLineEdit(settings.get("unsplash_key") or "")
         self.pexels_key = QLineEdit(settings.get("pexels_key") or "")
         self.pixabay_key = QLineEdit(settings.get("pixabay_key") or "")
-        for field in (self.unsplash_key, self.pexels_key, self.pixabay_key):
+        self.smithsonian_key = QLineEdit(settings.get("smithsonian_key") or "")
+        self.github_token = QLineEdit(settings.get("github_token") or "")
+        for field in (self.unsplash_key, self.pexels_key, self.pixabay_key,
+                      self.smithsonian_key, self.github_token):
             field.setEchoMode(QLineEdit.EchoMode.Password)
             field.setPlaceholderText("Optional free API key")
+        self.github_token.setPlaceholderText("Optional token; raises the GitHub rate limit")
         form.addRow("Unsplash key", self.unsplash_key)
         form.addRow("Pexels key", self.pexels_key)
         form.addRow("Pixabay key", self.pixabay_key)
+        form.addRow("Smithsonian key", self.smithsonian_key)
+        form.addRow("GitHub token", self.github_token)
         layout.addLayout(form)
-        layout.addWidget(QLabel("Wikimedia, Openverse, NASA and Local Library need no key."))
+        layout.addWidget(QLabel(
+            "Wikimedia, Openverse, NASA, Library of Congress, The Met and "
+            "Internet Archive need no key."))
         layout.addStretch(1)
         return page
 
@@ -127,6 +135,8 @@ class SettingsDialog(QDialog):
             "unsplash_key": self.unsplash_key.text().strip(),
             "pexels_key": self.pexels_key.text().strip(),
             "pixabay_key": self.pixabay_key.text().strip(),
+            "smithsonian_key": self.smithsonian_key.text().strip(),
+            "github_token": self.github_token.text().strip(),
         }
         self.config.set_repo_settings(settings)
         previous = self.config.llm_config()
@@ -143,8 +153,10 @@ class SettingsDialog(QDialog):
         self.config.set_llm_config(config)
         try:
             self.config.save()
-        except OSError:
-            pass
+        except OSError as exc:
+            QMessageBox.warning(
+                self, "Frame Atelier", f"Could not save settings: {exc}")
+            return
         if self.repo_manager is not None and hasattr(self.repo_manager, "reconfigure"):
             self.repo_manager.reconfigure(settings)
         if self.repo_panel is not None and hasattr(self.repo_panel, "_load_settings"):

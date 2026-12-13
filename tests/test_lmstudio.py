@@ -142,6 +142,71 @@ class LMStudioClientTests(unittest.TestCase):
                                   {"instance_id": "two:1"}])
 
 
+class StreamParsingTests(unittest.TestCase):
+    def test_multiline_events_comments_and_done(self):
+        def stream(url, payload=None, headers=None, timeout=120):
+            yield b'data: {"choices":[{"delta":{"content":"A "}}]}\n\n'
+            yield b": keepalive comment\n\n"
+            yield b'data: {"choices":[{"delta":\ndata: {"content":"storm"}}]}\n\n'
+            yield (b'data: {"choices":[{"delta":{"content":"!"},'
+                   b'"finish_reason":"stop"}],"usage":{"total_tokens":3}}\n\n')
+            yield b"data: [DONE]\n\n"
+
+        with patch("fa.llm.lmstudio.http_stream", side_effect=stream):
+            client = LMStudioClient(LLMConfig(model="local", streaming=True))
+            response = client.chat([{"role": "user", "content": "storm"}])
+        self.assertEqual(response.text, "A storm!")
+        self.assertEqual(response.finish_reason, "stop")
+        self.assertEqual(response.usage["total_tokens"], 3)
+
+    def test_cancel_mid_stream_closes_generator(self):
+        closed = []
+        cancel = threading.Event()
+
+        def stream(url, payload=None, headers=None, timeout=120):
+            try:
+                yield b'data: {"choices":[{"delta":{"content":"one"}}]}\n\n'
+                yield b'data: {"choices":[{"delta":{"content":"two"}}]}\n\n'
+            finally:
+                closed.append(True)
+
+        def progress(full, chunk):
+            cancel.set()
+
+        with patch("fa.llm.lmstudio.http_stream", side_effect=stream):
+            client = LMStudioClient(LLMConfig(model="local", streaming=True))
+            with self.assertRaises(LLMCancelled):
+                client.chat([{"role": "user", "content": "storm"}],
+                            progress=progress, cancel=cancel)
+        self.assertTrue(closed)
+
+    def test_management_failures_surface_as_llm_errors(self):
+        with patch("fa.llm.lmstudio.http_json",
+                   return_value=(503, None, b"unavailable")):
+            client = LMStudioClient(LLMConfig(model="local"))
+            with self.assertRaises(LLMError):
+                client.load_model("local")
+        native = {"models": [{"key": "local", "loaded_instances": [{"id": "local:1"}]}]}
+
+        def unload_fails(url, payload=None, headers=None, timeout=15, method=None):
+            if url.endswith("/api/v1/models") and payload is None:
+                return 200, native, b""
+            return 500, None, b"unload failed"
+
+        with patch("fa.llm.lmstudio.http_json", side_effect=unload_fails):
+            with self.assertRaisesRegex(LLMError, "unload failed"):
+                LMStudioClient(LLMConfig(model="local")).unload_model("local")
+
+    def test_timeout_becomes_clean_error(self):
+        with patch("fa.llm.lmstudio.http_json", side_effect=LLMError("timed out")):
+            client = LMStudioClient(LLMConfig(model="local", streaming=False))
+            ok, message = client.test_connection()
+            self.assertFalse(ok)
+            self.assertIn("timed out", message)
+            with self.assertRaises(LLMError):
+                client.chat([{"role": "user", "content": "x"}])
+
+
 class PromptTests(unittest.TestCase):
     def test_parse_enhancer_variants(self):
         self.assertEqual(

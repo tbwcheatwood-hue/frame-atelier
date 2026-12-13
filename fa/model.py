@@ -7,6 +7,7 @@ described by ``schema_version`` and are only filled in by
 was written.
 """
 
+import contextlib
 import copy
 import json
 import math
@@ -45,13 +46,10 @@ def _has_string(obj, field, location, *, allow_empty=False):
 
 def _number(obj, field, location, *, default=None):
     val = obj.get(field, default)
-    if type(val) not in (int, float):
-        _fail(f"{location}{field}", "expected a finite number")
-    try:
-        if math.isfinite(val):
-            return val
-    except OverflowError:
-        pass
+    if type(val) is int:
+        return val
+    if type(val) is float and math.isfinite(val):
+        return val
     _fail(f"{location}{field}", "expected a finite number")
 
 
@@ -182,15 +180,16 @@ def validate_project(project):
             if "\x00" in path:
                 _fail(loc + "path", "must not contain a null character")
             mask = layer.get("mask_path")
-            if mask is not None and (not isinstance(mask, str) or not mask.strip()):
-                _fail(loc + "mask_path", "expected a nonempty string or null")
+            if mask is not None:
+                if not isinstance(mask, str) or not mask.strip():
+                    _fail(loc + "mask_path", "expected a nonempty string or null")
+                if "\x00" in mask:
+                    _fail(loc + "mask_path", "must not contain a null character")
         elif kind == "text":
             _has_string(layer, "text", loc, allow_empty=True)
         elif kind == "video":
             _validate_video(layer, loc)
-        elif kind == "group":
-            pass
-        else:
+        elif kind != "group":
             _fail(loc + "kind", "expected image, text, video or group")
         if type(layer.get("visible")) is not bool:
             _fail(loc + "visible", "expected true or false")
@@ -305,19 +304,15 @@ def save_project(project, path):
             os.fsync(stream.fileno())
         os.replace(tempname, path)
         # Best-effort directory fsync on platforms/filesystems that support it.
-        try:
+        with contextlib.suppress(OSError):
             dirfd = os.open(path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
             try:
                 os.fsync(dirfd)
             finally:
                 os.close(dirfd)
-        except OSError:
-            pass
     finally:
-        try:
+        with contextlib.suppress(FileNotFoundError):
             os.unlink(tempname)
-        except FileNotFoundError:
-            pass
 
 
 def migrate_project(project):
@@ -452,11 +447,11 @@ def move_layer_to_group(project, layer_id, group_id):
     return document
 
 
-def _resolve_source(path, project):
-    candidate = Path(os.fspath(path))
+def _resolve_source(path, base_dir):
+    candidate = Path(os.fspath(path)).expanduser()
     if candidate.is_absolute():
         return candidate
-    return Path(os.getcwd()) / candidate
+    return Path(base_dir) / candidate
 
 
 def _unique_name(name, used):
@@ -481,6 +476,8 @@ def package_project(project, destination, *, as_zip=False):
     destination = _abs(destination)
     if as_zip and destination.suffix.lower() != ".zip":
         destination = destination.with_suffix(".zip")
+    if not as_zip and destination.is_file():
+        raise ProjectError(f"package destination is a file: {destination}")
     parent = destination.parent
     parent.mkdir(parents=True, exist_ok=True)
     staging = Path(tempfile.mkdtemp(prefix=".frame-package-", dir=parent))
@@ -496,7 +493,7 @@ def package_project(project, destination, *, as_zip=False):
                 raw = layer.get(field)
                 if not raw:
                     continue
-                source = _resolve_source(raw, project)
+                source = _resolve_source(raw, Path.cwd())
                 if not source.is_file():
                     continue
                 name = _unique_name(source.name or "asset", used)

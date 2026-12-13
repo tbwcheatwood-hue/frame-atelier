@@ -9,6 +9,7 @@ page that is actually returned, so walking a folder full of paths stays cheap.
 from __future__ import annotations
 
 import hashlib
+import logging
 import os
 import shutil
 import tempfile
@@ -32,6 +33,8 @@ MAX_INDEX = 100_000
 INDEX_BATCH = 256
 DEFAULT_INDEX_BUDGET = 4.0
 ORIENTATION_SCAN_LIMIT = 2000
+
+log = logging.getLogger(__name__)
 
 
 class LocalLibraryProvider(ImageRepoProvider):
@@ -63,7 +66,18 @@ class LocalLibraryProvider(ImageRepoProvider):
         raw = self.settings.get("local_folders") or []
         if isinstance(raw, (str, os.PathLike)):
             raw = [raw]
-        return [Path(item).expanduser() for item in raw if str(item).strip()]
+        folders: list[Path] = []
+        for item in raw:
+            if not str(item).strip():
+                continue
+            try:
+                path = Path(item).expanduser()
+                if not path.is_absolute():
+                    path = Path.cwd() / path
+                folders.append(path.resolve())
+            except (OSError, RuntimeError, ValueError):
+                continue
+        return folders
 
     def available(self) -> bool:
         return any(folder.is_dir() for folder in self.folders)
@@ -125,40 +139,45 @@ class LocalLibraryProvider(ImageRepoProvider):
         assets: list[RemoteAsset] = []
         seen: set[str] = set()
         last_publish = time.monotonic()
-        for root in self.folders:
-            if stop.is_set() or len(assets) >= MAX_INDEX:
-                break
-            if not root.is_dir():
-                continue
-            for dirpath, dirnames, filenames in os.walk(root):
+        try:
+            for root in self.folders:
                 if stop.is_set() or len(assets) >= MAX_INDEX:
                     break
-                dirnames[:] = [name for name in dirnames if not name.startswith(".")]
-                for name in filenames:
+                if not root.is_dir():
+                    continue
+                for dirpath, dirnames, filenames in os.walk(root):
                     if stop.is_set() or len(assets) >= MAX_INDEX:
                         break
-                    if name.startswith("."):
-                        continue
-                    path = Path(dirpath) / name
-                    if path.suffix.lower() not in IMAGE_SUFFIXES:
-                        continue
-                    try:
-                        key = str(path.resolve())
-                    except OSError:
-                        key = str(path.absolute())
-                    if key in seen:
-                        continue
-                    seen.add(key)
-                    asset = self._asset_from_path(path, root, key)
-                    if asset is None:
-                        continue
-                    assets.append(asset)
-                    now = time.monotonic()
-                    if (len(assets) <= 8 or len(assets) % INDEX_BATCH == 0
-                            or now - last_publish >= 0.25):
-                        self._publish(token, assets)
-                        last_publish = now
-        self._finish(token, signature, assets)
+                    dirnames[:] = [name for name in dirnames if not name.startswith(".")]
+                    for name in filenames:
+                        if stop.is_set() or len(assets) >= MAX_INDEX:
+                            break
+                        if name.startswith("."):
+                            continue
+                        path = Path(dirpath) / name
+                        if path.suffix.lower() not in IMAGE_SUFFIXES:
+                            continue
+                        try:
+                            key = str(path.resolve())
+                        except OSError:
+                            key = str(path.absolute())
+                        if key in seen:
+                            continue
+                        seen.add(key)
+                        asset = self._asset_from_path(path, root, key)
+                        if asset is None:
+                            continue
+                        assets.append(asset)
+                        now = time.monotonic()
+                        if (len(assets) <= 8 or len(assets) % INDEX_BATCH == 0
+                                or now - last_publish >= 0.25):
+                            self._publish(token, assets)
+                            last_publish = now
+        except OSError as exc:
+            # A folder may vanish or be unreadable mid-scan; keep the partial index.
+            log.debug("Local library scan stopped early: %s", exc)
+        finally:
+            self._finish(token, signature, assets)
 
     def _asset_from_path(self, path: Path, root: Path, key: str) -> RemoteAsset | None:
         try:
@@ -172,6 +191,10 @@ class LocalLibraryProvider(ImageRepoProvider):
         digest = hashlib.sha1(key.encode("utf-8")).hexdigest()[:16]
         tags = [part for part in relative.parts[:-1]]
         tags.append(path.stem)
+        try:
+            uri = path.resolve().as_uri()
+        except (OSError, ValueError):
+            uri = str(path)
         return RemoteAsset(
             id=f"local:{digest}",
             source=self.name,
@@ -181,10 +204,10 @@ class LocalLibraryProvider(ImageRepoProvider):
             attribution=f"{path.stem} — Local / user-owned — {root}",
             width=0,
             height=0,
-            thumb_url=path.as_uri(),
-            full_url=path.as_uri(),
+            thumb_url=uri,
+            full_url=uri,
             tags=tags,
-            page_url=path.as_uri(),
+            page_url=uri,
             local_path=str(path),
             extra={"relative": str(relative), "root": str(root), "mtime_ns": mtime},
         )
@@ -284,10 +307,11 @@ class LocalLibraryProvider(ImageRepoProvider):
         return license_ok(value, license_filter)
 
     def download(self, asset, dest_dir, filename=None):
-        source = Path(asset.local_path or asset.full_url)
-        if asset.full_url.startswith("file://") and not asset.local_path:
+        full_url = str(asset.full_url or "")
+        source = Path(asset.local_path or full_url)
+        if full_url.startswith("file://") and not asset.local_path:
             from urllib.parse import unquote, urlsplit
-            source = Path(unquote(urlsplit(asset.full_url).path))
+            source = Path(unquote(urlsplit(full_url).path))
         if not source.is_file():
             raise RepoError(f"Local asset is missing: {source}")
         dest = Path(dest_dir)

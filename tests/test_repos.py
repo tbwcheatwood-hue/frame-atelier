@@ -11,13 +11,19 @@ from unittest.mock import patch
 from PIL import Image
 
 from fa.contracts import RemoteAsset, RepoSearchResult
-from fa.repos.base import ImageRepoProvider, RepoError
+from fa.repos.base import ImageRepoProvider, RepoError, _prune_cache
+from fa.repos.direct_url import DirectUrlProvider, fetch_image
+from fa.repos.github_repo import GitHubRepoProvider
+from fa.repos.internet_archive import InternetArchiveProvider
 from fa.repos.local_library import LocalLibraryProvider
+from fa.repos.loc import LibraryOfCongressProvider
 from fa.repos.manager import RepoManager
+from fa.repos.met import MetProvider
 from fa.repos.nasa import NasaProvider
 from fa.repos.openverse import OpenverseProvider
 from fa.repos.pexels import PexelsProvider
 from fa.repos.pixabay import PixabayProvider
+from fa.repos.smithsonian import SmithsonianProvider
 from fa.repos.unsplash import UnsplashProvider
 from fa.repos.wikimedia import WikimediaProvider
 
@@ -96,6 +102,83 @@ class ProviderParsingTests(unittest.TestCase):
                 path = NasaProvider(timeout=2).download(asset, directory)
             self.assertTrue(Path(path).is_file())
 
+    def test_loc_parses_public_domain_photo(self):
+        payload = {"pagination": {"of": 1}, "results": [{
+            "id": "loc-1", "title": "<b>Harbour</b>", "contributor": ["Ann"],
+            "image_url": ["https://tile/loc.jpg"],
+            "thumbnail": {"image_url": "https://tile/loc_t.jpg"},
+            "rights": ["Public domain"], "width": 800, "height": 600,
+            "item": {"link": "https://www.loc.gov/item/loc-1/"},
+            "subject": ["harbour"]}]}
+        with patch("fa.repos.loc.http_json", side_effect=fake_http(payload)):
+            result = LibraryOfCongressProvider(timeout=2).search("harbour")
+        asset = result.assets[0]
+        self.assertEqual((asset.source, asset.author, asset.title),
+                         ("loc", "Ann", "Harbour"))
+        self.assertIn("Public Domain", asset.license)
+        self.assertEqual(asset.full_url, "https://tile/loc.jpg")
+        self.assertEqual(asset.thumb_url, "https://tile/loc_t.jpg")
+        self.assertEqual(result.total, 1)
+
+    def test_met_skips_non_public_domain_and_missing_objects(self):
+        search = {"objectIDs": [1, 2, 3]}
+        first = {"isPublicDomain": True, "primaryImage": "https://met/one.jpg",
+                 "primaryImageSmall": "https://met/one_t.jpg", "title": "Ship",
+                 "artistDisplayName": "Ann", "objectURL": "https://met/1",
+                 "primaryImageWidth": 900, "primaryImageHeight": 600,
+                 "tags": [{"term": "sea"}]}
+        second = {"isPublicDomain": False, "primaryImage": "https://met/two.jpg"}
+
+        def met_http(url, data=None, headers=None, timeout=10, method=None):
+            if "search" in url:
+                return 200, search, b""
+            if url.endswith("/objects/1"):
+                return 200, first, b""
+            if url.endswith("/objects/2"):
+                return 200, second, b""
+            return 500, None, b""
+
+        with patch("fa.repos.met.http_json", side_effect=met_http):
+            result = MetProvider(timeout=2).search("ship")
+        self.assertEqual(len(result.assets), 1)
+        asset = result.assets[0]
+        self.assertEqual((asset.source, asset.author, asset.license),
+                         ("met", "Ann", "Public Domain (The Met)"))
+        self.assertEqual(asset.full_url, "https://met/one.jpg")
+        self.assertEqual(result.total, 3)
+
+    def test_internet_archive_filters_mediatype_and_maps_item_image(self):
+        payload = {"response": {"numFound": 1, "docs": [{
+            "identifier": "storm_1", "title": ["Storm at sea"],
+            "creator": ["Ann"], "rights": "Public domain",
+            "width": 800, "height": 600}]}}
+        with patch("fa.repos.internet_archive.http_json", side_effect=fake_http(payload)):
+            result = InternetArchiveProvider(timeout=2).search("storm")
+        asset = result.assets[0]
+        self.assertEqual(asset.source, "archive")
+        self.assertEqual(asset.full_url, "https://archive.org/services/img/storm_1")
+        self.assertEqual(asset.page_url, "https://archive.org/details/storm_1")
+
+    def test_smithsonian_needs_key_and_parses_media(self):
+        self.assertFalse(SmithsonianProvider({"smithsonian_key": ""}).available())
+        payload = {"response": {"rowCount": 1, "rows": [{
+            "id": "si-1", "title": "Lighthouse",
+            "content": {
+                "descriptiveNonRecessedText": {
+                    "title": {"content": "Lighthouse"},
+                    "guid": "https://www.si.edu/object/si-1"},
+                "online_media": {"media": [{
+                    "content": "https://ids/si.jpg",
+                    "thumbnail": "https://ids/si_t.jpg"}]},
+                "freetext": {"name": [{"label": "Creator", "content": "Ann"},
+                                      {"label": "Topic", "content": "sea"}]}}}]}}
+        with patch("fa.repos.smithsonian.http_json", side_effect=fake_http(payload)):
+            result = SmithsonianProvider({"smithsonian_key": "k"}, timeout=2).search("ship")
+        asset = result.assets[0]
+        self.assertEqual((asset.source, asset.author, asset.full_url),
+                         ("smithsonian", "Ann", "https://ids/si.jpg"))
+        self.assertEqual(asset.license, "CC0 (Smithsonian Open Access)")
+
     def test_optional_key_providers_parse_and_availability(self):
         unsplash = {"total": 1, "total_pages": 1, "results": [{
             "id": "u1", "alt_description": "Rain", "width": 800, "height": 600,
@@ -170,6 +253,123 @@ class LocalLibraryTests(unittest.TestCase):
             target = provider.download(asset, Path(directory) / "out")
             self.assertTrue(Path(target).is_file())
             self.assertEqual(Path(target).read_bytes(), Path(asset.local_path).read_bytes())
+
+
+class CacheAndIsolationTests(unittest.TestCase):
+    def test_thumbnail_cache_is_pruned_to_a_bound(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for index in range(6):
+                target = root / f"thumb-{index}.png"
+                target.write_bytes(b"x" * (index + 1))
+                time.sleep(0.002)
+            _prune_cache(root, max_files=2, max_bytes=1024 * 1024)
+            remaining = sorted(path.name for path in root.iterdir())
+            self.assertEqual(len(remaining), 2)
+            self.assertIn("thumb-5.png", remaining)
+
+    def test_rate_limited_provider_does_not_stall_federation(self):
+        started = time.monotonic()
+        manager = RepoManager(providers=[
+            FakeProvider("limited", error="rate limited"),
+            FakeProvider("good", [asset("g1", "good", "Harbour", "https://x/g.jpg")]),
+        ], timeout=.5)
+        result = manager.search("harbour")
+        elapsed = time.monotonic() - started
+        self.assertLess(elapsed, 2.0)
+        self.assertIn("rate limited", result.errors["limited"])
+        self.assertEqual([item.source for item in result.assets], ["good"])
+        manager.search("harbour")
+        self.assertGreaterEqual(manager.breaker_state("limited")["failures"], 2)
+
+
+class GitHubAndUrlTests(unittest.TestCase):
+    def test_github_tree_filters_non_images_and_maps_raw_urls(self):
+        tree = {"tree": [
+            {"type": "blob", "path": "art/harbour.png"},
+            {"type": "blob", "path": "README.md"},
+            {"type": "tree", "path": "art"},
+            {"type": "blob", "path": "photos/street.jpg"},
+            {"type": "blob", "path": "notes/readme.txt"},
+            {"type": "blob", "path": "art/more/sea.webp"}]}
+        calls = []
+
+        def gh_http(url, data=None, headers=None, timeout=10, method=None):
+            calls.append((url, headers))
+            return 200, tree, b""
+
+        with patch("fa.repos.github_repo.http_json", side_effect=gh_http):
+            result = GitHubRepoProvider(timeout=2).search("owner/repo@main#art")
+        self.assertEqual(len(result.assets), 2)
+        titles = sorted(asset.title for asset in result.assets)
+        self.assertEqual(titles, ["harbour", "sea"])
+        asset = result.assets[0]
+        self.assertEqual(asset.source, "github")
+        self.assertEqual(
+            asset.full_url,
+            "https://raw.githubusercontent.com/owner/repo/main/" + asset.extra["path"])
+        self.assertIn("/blob/main/", asset.page_url)
+        self.assertTrue(calls[0][0].endswith("/git/trees/main?recursive=1"))
+
+    def test_github_token_header_and_url_spec(self):
+        tree = {"tree": [{"type": "blob", "path": "images/one.jpg"},
+                          {"type": "blob", "path": "other/two.png"}]}
+        calls = []
+
+        def gh_http(url, data=None, headers=None, timeout=10, method=None):
+            calls.append(headers or {})
+            return 200, tree, b""
+
+        provider = GitHubRepoProvider({"github_token": "tok"}, timeout=2)
+        with patch("fa.repos.github_repo.http_json", side_effect=gh_http):
+            result = provider.search("https://github.com/owner/repo/tree/dev/images")
+        self.assertEqual(len(result.assets), 1)
+        self.assertEqual(calls[0].get("Authorization"), "Bearer tok")
+        self.assertIn("/dev/images/one.jpg", result.assets[0].full_url)
+        with self.assertRaises(RepoError):
+            provider.search("not-a-repo")
+
+    def test_direct_url_inspects_and_downloads_sanitized_name(self):
+        with tempfile.TemporaryDirectory() as directory:
+            image = Path(directory) / "source.png"
+            Image.new("RGB", (64, 48), (5, 10, 15)).save(image)
+            payload = image.read_bytes()
+            with patch("fa.repos.direct_url.fetch_image",
+                       return_value=("image/png", payload)):
+                provider = DirectUrlProvider(timeout=2)
+                asset = provider.inspect("https://hf.co/model/resolve/main/art.png")
+                self.assertEqual((asset.width, asset.height), (64, 48))
+                self.assertEqual(asset.source, "url")
+                target = provider.download(asset, Path(directory) / "imported",
+                                           filename="../evil name.png")
+            self.assertTrue(Path(target).is_file())
+            self.assertEqual(Path(target).parent, Path(directory) / "imported")
+            self.assertNotIn("..", Path(target).name)
+
+    def test_fetch_image_rejects_bad_type_and_oversize(self):
+        class FakeResponse:
+            def __init__(self, content_type, data):
+                self.status = 200
+                self.headers = {"Content-Type": content_type}
+                self._data = data
+
+            def read(self, amount=-1):
+                return self._data
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        with patch("fa.repos.direct_url.urllib.request.urlopen",
+                   return_value=FakeResponse("text/html", b"<html>")):
+            with self.assertRaises(RepoError):
+                fetch_image("https://x/page.html")
+        with patch("fa.repos.direct_url.urllib.request.urlopen",
+                   return_value=FakeResponse("image/png", b"x" * 32)):
+            with self.assertRaises(RepoError):
+                fetch_image("https://x/big.png", max_bytes=8)
 
 
 class FakeProvider(ImageRepoProvider):
@@ -251,6 +451,33 @@ class ManagerTests(unittest.TestCase):
             self.assertEqual(metadata["source_id"], "abc")
             self.assertTrue(metadata["attribution"])
             self.assertIn("Harbour Light", manager.attribution(item))
+
+    def test_new_zero_key_providers_are_registered(self):
+        manager = RepoManager(settings={}, providers=None, cache_dir=tempfile.gettempdir())
+        self.addCleanup(manager.close)
+        names = manager.provider_names()
+        for name in ("loc", "met", "archive"):
+            self.assertIn(name, names)
+        self.assertNotIn("smithsonian", names)
+
+    def test_manager_github_import_and_url_import(self):
+        tree = {"tree": [{"type": "blob", "path": "one.png"}]}
+        with patch("fa.repos.github_repo.http_json",
+                   side_effect=fake_http(tree)):
+            manager = RepoManager(providers=[], cache_dir=tempfile.gettempdir())
+            result = manager.github_assets("owner/repo")
+        self.assertEqual(len(result.assets), 1)
+        self.assertEqual(manager.breaker_state("github")["failures"], 0)
+        with tempfile.TemporaryDirectory() as directory:
+            image = Path(directory) / "source.png"
+            Image.new("RGB", (32, 32), (1, 2, 3)).save(image)
+            with patch("fa.repos.direct_url.fetch_image",
+                       return_value=("image/png", image.read_bytes())):
+                asset, path = manager.import_url("https://x/one.png",
+                                                 Path(directory) / "assets/imported")
+            self.assertTrue(Path(path).is_file())
+            self.assertEqual(asset.source, "url")
+            self.assertIn("assets/imported", str(path))
 
     def test_remote_asset_round_trip(self):
         item = asset("r1", "nasa", "Moon", "https://x/moon.jpg")

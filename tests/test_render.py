@@ -6,6 +6,7 @@ import subprocess
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch
 
 from PIL import Image, ImageDraw
 
@@ -94,6 +95,110 @@ class StageFixture(unittest.TestCase):
         self.assertEqual(before, target.read_bytes())
         self.assertEqual([], list(self.path.glob(".frame-atelier-*")))
 
+
+
+class CacheInvalidationTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = Path(self.tmp.name)
+        Image.new("RGBA", (96, 54), (30, 58, 95, 255)).save(self.path / "bg.png")
+        foreground = Image.new("RGBA", (96, 54), (200, 90, 40, 255))
+        ImageDraw.Draw(foreground).rectangle((10, 10, 40, 40), fill=(20, 140, 210, 200))
+        foreground.save(self.path / "fg.png")
+        common = dict(visible=True, opacity=1, x=0, y=0, scale=1)
+        self.project = dict(version=1, schema_version=2, title="Cache", duration=1, fps=8,
+                            camera=0, layers=[
+                                dict(common, id="bg", name="Background", kind="image",
+                                     depth=0, path=str(self.path / "bg.png")),
+                                dict(common, id="fg", name="Foreground", kind="image",
+                                     depth=.4, path=str(self.path / "fg.png")),
+                            ])
+
+    def _base(self, renderer):
+        renderer.clear_cache()
+        return renderer.render(self.project, 0, 160, 90).tobytes()
+
+    def test_every_pixel_property_invalidates_the_cache(self):
+        def move_x(project):
+            project["layers"][-1]["x"] = .12
+
+        def move_y(project):
+            project["layers"][-1]["y"] = .12
+
+        def scale(project):
+            project["layers"][-1]["scale"] = 1.3
+
+        def rotate(project):
+            project["layers"][-1]["rotation"] = 15
+
+        def opacity(project):
+            project["layers"][-1]["opacity"] = .4
+
+        def blend(project):
+            project["layers"][-1]["blend_mode"] = "multiply"
+
+        def hide(project):
+            project["layers"][-1]["visible"] = False
+
+        def order(project):
+            project["layers"].reverse()
+
+        def blur(project):
+            project["layers"][-1]["effects"] = {"blur": 2.0}
+
+        def exposure(project):
+            project["layers"][-1]["effects"] = {"exposure": .5}
+
+        def tint(project):
+            project["layers"][-1]["effects"] = {"tint": [1, .6, .4]}
+
+        mutations = {"x": move_x, "y": move_y, "scale": scale, "rotation": rotate,
+                     "opacity": opacity, "blend": blend, "visible": hide,
+                     "z-order": order, "blur": blur, "exposure": exposure, "tint": tint}
+        with Renderer("cpu") as renderer:
+            for name, mutate in mutations.items():
+                with self.subTest(property=name):
+                    before = self._base(renderer)
+                    altered = deepcopy(self.project)
+                    mutate(altered)
+                    after = renderer.render(altered, 0, 160, 90).tobytes()
+                    self.assertNotEqual(before, after)
+                    self.assertGreater(renderer.cache_stats()["misses"], 0)
+                    self.assertEqual(after, renderer.render(altered, 0, 160, 90).tobytes())
+
+    def test_text_content_and_font_style_change_pixels(self):
+        project = deepcopy(self.project)
+        project["layers"].append(dict(id="title", name="Title", kind="text",
+                                      text="ATELIER", visible=True, opacity=1, depth=.3,
+                                      x=0, y=0, scale=1))
+        with Renderer("cpu") as renderer:
+            first = renderer.render(project, 0, 320, 180).tobytes()
+            changed = deepcopy(project)
+            changed["layers"][-1]["text"] = "SIGNAL"
+            second = renderer.render(changed, 0, 320, 180).tobytes()
+        self.assertNotEqual(first, second)
+
+    def test_zero_opacity_and_out_of_bounds_do_not_raise(self):
+        project = deepcopy(self.project)
+        project["layers"][-1]["opacity"] = 0
+        project["layers"][0]["x"] = 99
+        with Renderer("cpu") as renderer:
+            image = renderer.render(project, 0, 160, 90)
+        self.assertEqual(image.size, (160, 90))
+        self.assertEqual(image.mode, "RGB")
+
+    def test_jpeg_export_is_rgb_and_missing_ffmpeg_is_clean(self):
+        with Renderer("cpu"):
+            target = export_still(self.project, self.path / "still.jpg", 120, 68,
+                                  backend="cpu")
+        with Image.open(target) as image:
+            self.assertEqual(image.mode, "RGB")
+            self.assertEqual(image.format, "JPEG")
+        with patch("fa.render.shutil.which", return_value=None):
+            with self.assertRaisesRegex(RuntimeError, "FFmpeg is not installed"):
+                export_mp4(self.project, self.path / "clip.mp4", 160, 90,
+                           backend="cpu")
 
 
 class ExtendedRenderTests(unittest.TestCase):

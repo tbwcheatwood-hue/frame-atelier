@@ -1,6 +1,8 @@
 """Offline stage compositor, per-layer cache and atomic video export."""
 from __future__ import annotations
 
+import contextlib
+import logging
 import math
 import os
 from collections import OrderedDict
@@ -21,6 +23,8 @@ from fa.contracts import (
     normalize_effects,
 )
 from fa.model import effective_visibility
+
+log = logging.getLogger(__name__)
 
 MAX_SOURCE_PIXELS = 32_000_000
 _BG = (11, 23, 34)
@@ -341,7 +345,9 @@ class Renderer:
         trim_in = max(0.0, _number(layer.get("trim_in", 0), 0.0, 0, 36_000))
         trim_out = layer.get("trim_out")
         duration = self._video_info(path)
-        end = _number(trim_out, duration if duration else trim_in + 3600.0, trim_in, 36_000)
+        upper = min(36_000.0, duration) if duration else 36_000.0
+        end = _number(trim_out, duration if duration else trim_in + 3600.0,
+                      trim_in, max(trim_in, upper))
         span = max(1.0 / fps, end - trim_in)
         local = max(0.0, float(time_seconds) - trim_in)
         loop = layer.get("loop_mode", "loop")
@@ -375,10 +381,8 @@ class Renderer:
         except (OSError, ValueError, subprocess.SubprocessError, Image.DecompressionBombError):
             return None
         finally:
-            try:
+            with contextlib.suppress(OSError):
                 os.unlink(temp)
-            except OSError:
-                pass
 
     def _source(self, layer, time_seconds=0):
         kind = layer.get("kind")
@@ -412,17 +416,19 @@ class Renderer:
                 converted = ImageOps.exif_transpose(raw).convert("RGBA")
             converted.thumbnail((3840, 2160), Image.Resampling.LANCZOS)
             if mask is not None:
+                alpha = None
                 try:
                     with Image.open(mask[0]) as raw:
                         if raw.width * raw.height > MAX_SOURCE_PIXELS:
                             raise ValueError("mask is too large")
                         alpha = raw.getchannel("A") if "A" in raw.getbands() else raw.convert("L")
-                        if alpha.size != converted.size:
-                            alpha = alpha.resize(converted.size, Image.Resampling.LANCZOS)
-                        converted.putalpha(ImageChops.multiply(converted.getchannel("A"), alpha))
                 except (OSError, ValueError, Image.DecompressionBombError):
                     # A broken mask must not make an otherwise valid plate disappear.
-                    pass
+                    alpha = None
+                if alpha is not None:
+                    if alpha.size != converted.size:
+                        alpha = alpha.resize(converted.size, Image.Resampling.LANCZOS)
+                    converted.putalpha(ImageChops.multiply(converted.getchannel("A"), alpha))
             self._images.put(key, converted, converted.width * converted.height * 4)
             return key, converted
         except (OSError, TypeError, ValueError, Image.DecompressionBombError):
@@ -621,6 +627,10 @@ def export_still(project, path, width, height, time_seconds=0, *, supersample=1,
         raise ValueError("Still format must be PNG, WebP or JPEG.")
     w, h = int(width), int(height)
     ss = max(1, min(4, int(supersample)))
+    while ss > 1 and (w * ss * h * ss > _MAX_PIXELS or max(w, h) * ss > _MAX_SIDE):
+        # Supersampling is an optimisation: use the largest factor that fits
+        # the render budget instead of refusing a valid still size.
+        ss -= 1
     rw, rh = w * ss, h * ss
     if min(w, h) <= 0 or rw * rh > _MAX_PIXELS or max(rw, rh) > _MAX_SIDE:
         raise ValueError("Invalid still dimensions; supported maximum is 4096 × 2160 pixels.")
@@ -641,10 +651,8 @@ def export_still(project, path, width, height, time_seconds=0, *, supersample=1,
         os.replace(temp, out)
         return out
     finally:
-        try:
+        with contextlib.suppress(OSError):
             os.unlink(temp)
-        except OSError:
-            pass
 
 
 export_image = export_still
@@ -691,7 +699,7 @@ def _feed_pipe(proc, data, cancel):
             last_write = time.monotonic()
 
 
-def _encoder_args(suffix, w, h, quality):
+def _encoder_args(suffix, quality):
     if suffix == ".mp4":
         return ["-vf", "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p",
                 "-c:v", "libx264", "-threads", "4", "-preset", "veryfast",
@@ -736,7 +744,7 @@ def _export_video(project, path, width, height, suffix, progress=None, cancel=No
     if suffix != ".gif":
         cmd += ["-map", "0:v"]
     cmd += ["-an"]
-    cmd += _encoder_args(suffix, w, h, crf)
+    cmd += _encoder_args(suffix, crf)
     cmd += [tmp]
     proc = None
     try:
@@ -752,7 +760,12 @@ def _export_video(project, path, width, height, suffix, progress=None, cancel=No
                     _feed_pipe(proc, pixels, cancel)
                     if progress is not None:
                         progress((index + 1) / frames * .98)
-                proc.stdin.close()
+                try:
+                    proc.stdin.close()
+                except (BrokenPipeError, OSError):
+                    # The encoder may have exited early; the return-code check
+                    # below reports its stderr reason.
+                    proc.stdin = None
                 deadline = time.monotonic() + 60
                 while proc.poll() is None:
                     if _cancelled(cancel):
@@ -860,7 +873,7 @@ class RenderQueue:
     def _loop(self):
         try:
             renderer = Renderer(self.backend)
-        except Exception:
+        except RuntimeError:
             renderer = Renderer("cpu")
         try:
             while True:
@@ -883,7 +896,7 @@ class RenderQueue:
                     if target is not None:
                         try:
                             target(image, error)
-                        except Exception:
-                            pass
+                        except Exception:  # a UI callback must not stop previews
+                            log.debug("Preview callback failed", exc_info=True)
         finally:
             renderer.close()

@@ -3,9 +3,11 @@ from __future__ import annotations
 import argparse
 import copy
 import io
+import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -204,6 +206,10 @@ class Studio(QMainWindow):
         self.preview_queue = None
         self.preview_bridge = PreviewBridge()
         self.preview_bridge.ready.connect(self._preview_ready)
+        self._prop_timer = QTimer(self)
+        self._prop_timer.setSingleShot(True)
+        self._prop_timer.setInterval(450)
+        self._prop_timer.timeout.connect(self._finish_prop_edit)
         self.autosave_timer = QTimer(self)
         self.autosave_timer.setInterval(10_000)
         self.autosave_timer.timeout.connect(self._autosave_tick)
@@ -263,11 +269,14 @@ class Studio(QMainWindow):
         self.viewport.layerScaled.connect(self._scale_layer)
         self.viewport.layerRotated.connect(self._rotate_layer)
         self.viewport.layerSelected.connect(self._select_layer)
+        self.viewport.nudgeRequested.connect(self._nudge_layer)
         self.viewport.editFinished.connect(self._finish_canvas_edit)
         self.viewport.filesDropped.connect(self.import_files)
         self.viewport.zoomChanged.connect(
             lambda value: self.toolbar.set_zoom_text(f"{value:.0f}%"))
         cv.addWidget(self.viewport, 1)
+        # Two slim rows keep the transport controls from setting a wide
+        # minimum width, so the 960 px window can still show the drawer.
         control = QHBoxLayout()
         control.setSpacing(6)
         self.play_btn = button("Play", self.toggle_play)
@@ -275,24 +284,34 @@ class Studio(QMainWindow):
         control.addWidget(button("Restart", self.restart))
         self.scrub = QSlider(Qt.Orientation.Horizontal)
         self.scrub.setAccessibleName("Frame scrubber")
+        self.scrub.setMinimumWidth(40)
         self.scrub.valueChanged.connect(self.frame_change)
         control.addWidget(self.scrub, 1)
+        self.tc = label("", "scene")
+        self.tc.setMinimumWidth(0)
+        self.tc.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        control.addWidget(self.tc)
+        cv.addLayout(control)
+        options = QHBoxLayout()
+        options.setSpacing(6)
         self.aspect = QComboBox()
         self.aspect.setAccessibleName("Stage aspect")
         self.aspect.addItems(list(_ASPECT_LABELS))
+        self.aspect.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.aspect.setMinimumContentsLength(8)
         self.aspect.currentIndexChanged.connect(lambda _: self._aspect_changed())
-        control.addWidget(self.aspect)
-        self.tc = label("", "scene")
-        control.addWidget(self.tc)
-        control.addWidget(QLabel("Drift"))
+        options.addWidget(self.aspect, 1)
+        self.drift_label = label("Drift", "scene")
+        options.addWidget(self.drift_label)
         self.camera = QDoubleSpinBox()
         self.camera.setRange(0, 2)
         self.camera.setSingleStep(.1)
         self.camera.setKeyboardTracking(False)
         self.camera.setFixedWidth(68)
         self.camera.valueChanged.connect(self.change_camera)
-        control.addWidget(self.camera)
-        cv.addLayout(control)
+        options.addWidget(self.camera)
+        cv.addLayout(options)
         self.splitter.addWidget(center)
 
         self.inspector = Inspector()
@@ -320,6 +339,8 @@ class Studio(QMainWindow):
         self.llm_panel = LLMPanel(self.config)
         self.llm_panel.set_project(self.project, self._preset())
         self.repo_panel = RepoPanel(self.repo_manager, self.config)
+        self.repo_panel.project_dir_provider = lambda: self.path or str(
+            Path.cwd() / "untitled.frame.json")
 
         left = QWidget()
         left.setObjectName("leftzone")
@@ -466,8 +487,9 @@ class Studio(QMainWindow):
         target = base / "generated"
         try:
             target.mkdir(parents=True, exist_ok=True)
-        except OSError:
-            pass
+        except OSError as exc:
+            self.statusBar().showMessage(
+                f"Could not create {target}: {exc}", 6000)
         return target
 
     def _menus(self):
@@ -572,6 +594,7 @@ class Studio(QMainWindow):
 
     def load(self, project, path=None):
         self.pause()
+        self._prop_timer.stop()
         self._pending = None
         self.session.set_project(migrate_project(project), path=path)
         self.project = self.session.project
@@ -580,8 +603,8 @@ class Studio(QMainWindow):
         self._auto_fit = True
         try:
             self.gen_queue.output_dir = self._generated_dir()
-        except OSError:
-            pass
+        except OSError as exc:
+            self.statusBar().showMessage(f"Generated folder unavailable: {exc}", 6000)
         self.gen_panel.apply_project_defaults(self.project)
         self.autosave.discard(self.path)
         self.refresh()
@@ -609,7 +632,12 @@ class Studio(QMainWindow):
     def inspect(self):
         if self.updating:
             return
+        previous = self.active_layer
         self.active_layer = self.layers_panel.current_id()
+        if previous != self.active_layer:
+            # A property burst belongs to the layer that received it.
+            self._prop_timer.stop()
+            self._commit_pending()
         layer = self.active()
         self.inspector.set_layer(layer)
         self.viewport.set_project(self.project, self.active_layer)
@@ -627,11 +655,23 @@ class Studio(QMainWindow):
         values["name"] = values["name"] or layer["name"]
         if all(layer.get(key) == value for key, value in values.items()):
             return
-        self.remember("Edit layer")
+        self._begin_prop_edit("Edit layer")
         layer.update(values)
         item = self.layers.currentItem()
         if item is not None:
             item.setText(layer["name"])
+        self.mark_dirty()
+        self._prop_timer.start()
+        self.render_async()
+
+    def _begin_prop_edit(self, label="Edit layer"):
+        """Start one coalesced undo step for a burst of property changes."""
+        if self._pending is not None and self._pending_label == label:
+            return
+        self.remember(label)
+
+    def _finish_prop_edit(self):
+        self._prop_timer.stop()
         self._commit_pending()
         self.render()
 
@@ -645,11 +685,13 @@ class Studio(QMainWindow):
         self.render()
 
     def change_camera(self, value):
-        if not self.updating and self.project["camera"] != value:
-            self.remember("Camera drift")
-            self.project["camera"] = value
-            self._commit_pending()
-            self.render()
+        if self.updating or self.project["camera"] == value:
+            return
+        self._begin_prop_edit("Camera drift")
+        self.project["camera"] = value
+        self.mark_dirty()
+        self._prop_timer.start()
+        self.render_async()
 
     def set_lock(self, *args):
         value = bool(args[-1])
@@ -691,6 +733,7 @@ class Studio(QMainWindow):
         return aspect_size(preset, _VIDEO_LONG_EDGE[preset])
 
     def undo(self):
+        self._prop_timer.stop()
         self._commit_pending()
         state = self.history.undo()
         if state is None:
@@ -701,6 +744,7 @@ class Studio(QMainWindow):
         self.refresh()
 
     def redo(self):
+        self._prop_timer.stop()
         self._commit_pending()
         state = self.history.redo()
         if state is None:
@@ -749,8 +793,8 @@ class Studio(QMainWindow):
                         self.dirty = True
                         self.update_name()
                         return True
-        except OSError:
-            pass
+        except OSError as exc:
+            self.statusBar().showMessage(f"Autosave check failed: {exc}", 6000)
         return False
 
     def recover_autosave(self):
@@ -790,8 +834,8 @@ class Studio(QMainWindow):
         self.session.mark_saved(self.path)
         try:
             self.gen_queue.output_dir = self._generated_dir()
-        except OSError:
-            pass
+        except OSError as exc:
+            self.statusBar().showMessage(f"Generated folder unavailable: {exc}", 6000)
         self.update_name()
         self.statusBar().showMessage("Project saved", 4000)
         return True
@@ -1060,22 +1104,40 @@ class Studio(QMainWindow):
             self.render_async()
 
     def _finish_canvas_edit(self):
+        self._prop_timer.stop()
         self._commit_pending("Transform layer")
         self.mark_dirty()
         self.render()
         self.inspect()
+
+    def _nudge_layer(self, dx, dy):
+        layer = self.active()
+        if layer is None or not self._editable(layer):
+            return
+        self._begin_prop_edit("Transform layer")
+        layer["x"] = float(layer.get("x", 0.0)) + float(dx)
+        layer["y"] = float(layer.get("y", 0.0)) + float(dy)
+        self.mark_dirty()
+        self._prop_timer.start()
+        self.render_async()
 
     def render_async(self):
         if self.preview_queue is None:
             self.preview_queue = RenderQueue(self.backend, on_result=None)
         size = self._preview_size()
         frame = self.scrub.value()
-        self.preview_queue.submit(
-            copy.deepcopy(self.project), frame / self.project["fps"], *size,
-            callback=lambda image, error: self.preview_bridge.ready.emit(image, error))
+        try:
+            self.preview_queue.submit(
+                copy.deepcopy(self.project), frame / self.project["fps"], *size,
+                callback=lambda image, error: self.preview_bridge.ready.emit(image, error))
+        except RuntimeError:
+            # The preview worker closed during shutdown; render synchronously.
+            self.render()
 
     def _preview_ready(self, image, error):
         if image is None:
+            if error:
+                self.statusBar().showMessage(f"Preview: {error}", 5000)
             return
         bits = image.tobytes()
         qimage = QImage(bits, image.width, image.height, image.width * 3,
@@ -1241,6 +1303,7 @@ class Studio(QMainWindow):
 
     def _apply_enhanced_prompt(self, positive, negative):
         self.gen_panel.apply_enhanced_prompt(self._enhance_mode, positive, negative)
+        self._show_generate()
         self.statusBar().showMessage("Enhanced prompt applied.", 6000)
 
     def _pre_generate(self, mode):
@@ -1257,18 +1320,21 @@ class Studio(QMainWindow):
         self._show_assets()
         self.repo_panel.apply_keywords(queries)
 
-    def insert_repo_assets(self, assets):
-        assets = list(assets or [])
+    def _repo_asset_path(self, asset):
+        """Return the asset's file inside the project's assets/imported."""
         root = Path(self.path).parent if self.path else Path.cwd()
         target_dir = (root / "assets" / "imported").resolve()
+        existing = Path(asset.local_path) if asset.local_path else None
+        if existing and existing.is_file() and existing.resolve().parent == target_dir:
+            return existing
+        return self.repo_manager.download_to_project(asset, root)
+
+    def insert_repo_assets(self, assets):
+        assets = list(assets or [])
         inserted = 0
         for asset in assets:
             try:
-                existing = Path(asset.local_path) if asset.local_path else None
-                if existing and existing.is_file() and existing.resolve().parent == target_dir:
-                    path = existing
-                else:
-                    path = self.repo_manager.download_to_project(asset, root)
+                path = self._repo_asset_path(asset)
                 meta = self.repo_manager.asset_metadata(asset, path)
             except Exception as exc:
                 self.err(exc)
@@ -1315,6 +1381,17 @@ class Studio(QMainWindow):
         self.statusBar().showMessage(f"Replaced layer with {asset.title or 'stock asset'}.", 6000)
 
     def _send_asset_to_generation(self, asset, mode):
+        if mode == "i2v":
+            try:
+                path = self._repo_asset_path(asset)
+            except Exception as exc:
+                self.err(exc)
+                return
+            self.gen_panel.set_i2v_source(path, asset.title or asset.id)
+            self._show_generate()
+            self.statusBar().showMessage(
+                f"Sent {asset.title or 'asset'} to I2V · {Path(path).name}", 6000)
+            return
         active = self.active()
         local = Path(asset.local_path) if asset.local_path else None
         already_active = bool(
@@ -1373,7 +1450,9 @@ class Studio(QMainWindow):
             buffer = io.BytesIO()
             frame.save(buffer, "PNG")
             return buffer.getvalue(), width, height
-        except (OSError, RuntimeError, ValueError):
+        except (OSError, RuntimeError, ValueError) as exc:
+            self.statusBar().showMessage(
+                f"Full-size render failed ({exc}); using the preview frame.", 6000)
             image = self.current_pixmap.toImage()
             data = QByteArray()
             buffer = QBuffer(data)
@@ -1386,6 +1465,9 @@ class Studio(QMainWindow):
         layer = self.active()
         if layer is None or layer.get("kind") not in ("image", "video"):
             return None
+        if not layer.get("path"):
+            self.statusBar().showMessage("This layer has no media file.", 5000)
+            return None
         try:
             if layer.get("kind") == "image":
                 with Image.open(layer["path"]) as raw:
@@ -1395,10 +1477,9 @@ class Studio(QMainWindow):
                 return buffer.getvalue(), image.width, image.height
             ffmpeg = shutil.which("ffmpeg")
             if not ffmpeg:
+                self.statusBar().showMessage("FFmpeg is needed to read this clip.", 5000)
                 return None
-            import tempfile
             fd, temp = tempfile.mkstemp(suffix=".png")
-            import os
             os.close(fd)
             try:
                 subprocess.run([ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error",
@@ -1412,9 +1493,10 @@ class Studio(QMainWindow):
             finally:
                 try:
                     os.unlink(temp)
-                except OSError:
-                    pass
-        except (OSError, ValueError, subprocess.SubprocessError, Image.DecompressionBombError):
+                except OSError as exc:
+                    sys.stderr.write(f"Frame Atelier: temp cleanup failed: {exc}\n")
+        except (OSError, ValueError, subprocess.SubprocessError, Image.DecompressionBombError) as exc:
+            self.statusBar().showMessage(f"Could not read this layer: {exc}", 6000)
             return None
 
     def snapshot(self):
@@ -1538,11 +1620,11 @@ class Studio(QMainWindow):
     def _autosave_tick(self):
         if not self.dirty or self.saving:
             return
+        self.session.project = self.project
         try:
-            self.session.project = self.project
             self.session.note_autosave()
-        except (OSError, ValueError):
-            pass
+        except (OSError, ValueError) as exc:
+            self.statusBar().showMessage(f"Autosave failed: {exc}", 6000)
 
     def show_shortcuts(self):
         QMessageBox.information(
@@ -1587,6 +1669,14 @@ class Studio(QMainWindow):
     def eventFilter(self, watched, event):
         if event.type() == QEvent.Type.ShortcutOverride:
             focus = QApplication.focusWidget()
+            # A modal dialog (settings, rename prompt, mask pad) owns the
+            # keyboard: never let a window shortcut fire behind it.
+            if QApplication.activeModalWidget() is not None:
+                event.accept()
+                return True
+            if focus is not None and focus.window() is not self:
+                event.accept()
+                return True
             if self._is_text_input(focus):
                 key = event.key()
                 if key in _TEXT_SHORTCUT_KEYS:
@@ -1600,10 +1690,17 @@ class Studio(QMainWindow):
     def _is_text_input(self, widget) -> bool:
         while widget is not None:
             if isinstance(widget, (QLineEdit, QPlainTextEdit, QTextEdit,
-                                   QAbstractSpinBox)):
+                                   QAbstractSpinBox, QComboBox)):
                 return True
             widget = widget.parentWidget()
         return False
+
+    def _shutdown_step(self, name, callback):
+        """Run one teardown step; report the failure instead of hiding it."""
+        try:
+            callback()
+        except Exception as exc:
+            sys.stderr.write(f"Frame Atelier shutdown: {name} failed: {exc}\n")
 
     def closeEvent(self, event):
         if not self._stop_active_exports():
@@ -1614,41 +1711,24 @@ class Studio(QMainWindow):
             return
         self.pause()
         self._render_scheduled = False
-        self.autosave.discard(self.path)
+        self._shutdown_step("autosave removal", lambda: self.autosave.discard(self.path))
+        self._prop_timer.stop()
         if self.preview_queue is not None:
-            self.preview_queue.close(1.0)
-        try:
-            self.gen_panel.shutdown()
-        except Exception:
-            pass
-        try:
-            self.llm_panel.shutdown()
-        except Exception:
-            pass
-        try:
-            self.repo_panel.shutdown()
-        except Exception:
-            pass
-        try:
-            self.repo_manager.close()
-        except Exception:
-            pass
-        try:
-            self.gen_queue.close(1.0)
-        except Exception:
-            pass
-        try:
-            self.config.save()
-        except Exception:
-            pass
+            self._shutdown_step("preview queue",
+                                lambda: self.preview_queue.close(1.0))
+        self._shutdown_step("generate panel", self.gen_panel.shutdown)
+        self._shutdown_step("AI text panel", self.llm_panel.shutdown)
+        self._shutdown_step("asset hub panel", self.repo_panel.shutdown)
+        self._shutdown_step("repo manager", self.repo_manager.close)
+        self._shutdown_step("generation queue", lambda: self.gen_queue.close(1.0))
+        self._shutdown_step("settings save", self.config.save)
         if self._app_filter is not None:
-            try:
-                self._app_filter.removeEventFilter(self)
-            except Exception:
-                pass
+            self._shutdown_step(
+                "event filter removal",
+                lambda: self._app_filter.removeEventFilter(self))
             self._app_filter = None
         if hasattr(self.renderer, "close"):
-            self.renderer.close()
+            self._shutdown_step("renderer", self.renderer.close)
         event.accept()
 
 

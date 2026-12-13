@@ -25,11 +25,10 @@ class AppConfig:
 
     def load(self) -> dict:
         try:
-            self.data = json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            self.data = {}
-        if not isinstance(self.data, dict):
-            self.data = {}
+            value = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, RecursionError):
+            value = {}
+        self.data = value if isinstance(value, dict) else {}
         return self.data
 
     def save(self) -> None:
@@ -60,11 +59,16 @@ class AppConfig:
         repos = self.data.get("repos")
         if not isinstance(repos, dict):
             repos = {}
+        folders = repos.get("local_folders")
         return {
-            "local_folders": list(repos.get("local_folders") or []),
+            "local_folders": ([str(item) for item in folders
+                               if str(item).strip()]
+                              if isinstance(folders, (list, tuple)) else []),
             "unsplash_key": str(repos.get("unsplash_key") or ""),
             "pexels_key": str(repos.get("pexels_key") or ""),
             "pixabay_key": str(repos.get("pixabay_key") or ""),
+            "smithsonian_key": str(repos.get("smithsonian_key") or ""),
+            "github_token": str(repos.get("github_token") or ""),
             "thumb_cache_dir": str(repos.get("thumb_cache_dir") or ""),
         }
 
@@ -73,9 +77,16 @@ class AppConfig:
         if not isinstance(repos, dict):
             repos = {}
         for key in ("local_folders", "unsplash_key", "pexels_key",
-                    "pixabay_key", "thumb_cache_dir"):
-            if key in settings:
-                repos[key] = settings[key]
+                    "pixabay_key", "smithsonian_key", "github_token",
+                    "thumb_cache_dir"):
+            if key not in settings:
+                continue
+            value = settings[key]
+            if key == "local_folders":
+                folders = value if isinstance(value, (list, tuple)) else []
+                repos[key] = [str(item) for item in folders if str(item).strip()]
+            else:
+                repos[key] = str(value or "")
         self.data["repos"] = repos
 
     # -- LM Studio ------------------------------------------------------

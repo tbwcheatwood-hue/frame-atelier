@@ -57,7 +57,11 @@ def build_messages(workflow: str, payload: dict) -> list[dict]:
         user = f"Target: {mode} generation.\nRough idea: {prompt}"
     elif workflow == "title_copy":
         style = str(payload.get("style") or "Cinematic")
-        count = max(1, min(8, int(payload.get("count") or 3)))
+        try:
+            count = int(payload.get("count") or 3)
+        except (TypeError, ValueError):
+            count = 3
+        count = max(1, min(8, count))
         user = (f"Style: {style}. Write {count} titles for this shot:\n"
                 f"{payload.get('brief') or ''}")
     elif workflow == "scene_director":
@@ -87,24 +91,37 @@ def _lines(text: str) -> list[str]:
         line = re.sub(r"^\s*[-*#>]+\s*", "", line)
         line = re.sub(r"^\s*\d+[.)]\s*", "", line)
         line = line.strip().strip("\"'`").strip()
-        if line and not line.startswith("```"):
-            values.append(line)
+        if not line or line.startswith("```"):
+            continue
+        if line.endswith(":") and len(line.split()) <= 4:
+            continue
+        values.append(line)
     return values
 
 
 def parse_enhanced(text: str) -> dict:
+    """Split a positive/negative reply in either order."""
     value = _clean(text)
-    match = re.search(r"(?is)\bnegative(?:\s*prompt)?\s*[:\-]\s*", value)
+    label = re.compile(
+        r"\b(positive|negative)(?:\s*prompt)?\s*[:\-]\s*"
+        r"|^\s*prompt\s*[:\-]\s*",
+        re.IGNORECASE | re.MULTILINE)
+    matches = list(label.finditer(value))
+    positive = ""
     negative = ""
-    positive = value
-    if match:
-        positive = value[:match.start()]
-        negative = value[match.end():]
-    positive = re.sub(r"(?is)^\s*(?:positive|prompt)\s*(?:prompt)?\s*[:\-]\s*", "",
-                      positive).strip()
-    positive = re.sub(r"(?is)\bpositive(?:\s*prompt)?\s*[:\-]\s*", "", positive).strip()
-    negative = re.sub(r"(?is)^\s*negative(?:\s*prompt)?\s*[:\-]\s*", "",
-                      negative).strip()
+    if matches:
+        for index, match in enumerate(matches):
+            end = matches[index + 1].start() if index + 1 < len(matches) else len(value)
+            body = value[match.end():end].strip()
+            name = (match.group(1) or "positive").lower()
+            if name == "negative":
+                negative = body
+            else:
+                positive = body
+        if not positive and not negative:
+            positive = value
+    else:
+        positive = re.sub(r"(?is)^\s*(?:positive|prompt)\s*[:\-]\s*", "", value).strip()
     positive = re.sub(r"\s+", " ", positive).strip()
     negative = re.sub(r"\s+", " ", negative).strip()
     return {"positive": positive, "negative": negative}

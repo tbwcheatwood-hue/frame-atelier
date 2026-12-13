@@ -6,6 +6,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from fa.contracts import History
 from fa.model import (ProjectError, delete_layer, effective_visibility, insert_layer,
                       load_project, migrate_project, missing_assets, package_project,
                       relink_asset, reorder_layer, save_project, validate_project)
@@ -101,6 +102,110 @@ class ProjectTests(unittest.TestCase):
                 with self.assertRaises(ProjectError):
                     load_project(self.path)
 
+
+
+class DeepAuditModelTests(unittest.TestCase):
+    def setUp(self):
+        work = tempfile.TemporaryDirectory()
+        self.addCleanup(work.cleanup)
+        self.directory = Path(work.name)
+        self.asset = self.directory / "plate.png"
+        self.asset.write_bytes(b"not decoded by model")
+        self.root = Path(__file__).resolve().parent.parent
+
+    def test_legacy_stormglass_round_trip_is_lossless(self):
+        original = self.root / "Stormglass.frame.json"
+        before = original.read_bytes()
+        document = load_project(original)
+        self.assertEqual(load_project(original), document)
+        target = self.directory / "copy.frame.json"
+        save_project(document, target)
+        self.assertEqual(load_project(target), document)
+        self.assertEqual(original.read_bytes(), before)
+        self.assertEqual(missing_assets(document), [])
+
+    def test_package_zip_extracts_with_working_relative_links(self):
+        import zipfile
+
+        document = scene(self.asset)
+        archive = package_project(document, self.directory / "bundle.zip", as_zip=True)
+        extracted = self.directory / "extracted"
+        with zipfile.ZipFile(archive) as zipped:
+            zipped.extractall(extracted)
+        documents = list(extracted.glob("*.frame.json"))
+        self.assertEqual(len(documents), 1)
+        packaged = load_project(documents[0])
+        self.assertEqual(missing_assets(packaged), [])
+        self.assertTrue(Path(packaged["layers"][0]["path"]).is_file())
+
+    def test_history_isolates_live_project_from_snapshots(self):
+        session = StudioSession(scene(self.asset))
+        first = copy.deepcopy(session.project)
+        first["layers"][1]["x"] = 0.2
+        session.edit(first, "Move")
+        second = copy.deepcopy(session.project)
+        second["layers"][1]["x"] = 0.4
+        session.edit(second, "Move again")
+        self.assertTrue(session.undo())
+        self.assertAlmostEqual(session.project["layers"][1]["x"], 0.2)
+        session.project["title"] = "mutated in place"
+        self.assertTrue(session.redo())
+        self.assertTrue(session.undo())
+        self.assertEqual(session.project["title"], "Stormglass Station")
+        self.assertAlmostEqual(session.project["layers"][1]["x"], 0.2)
+
+    def test_redo_truncates_and_history_is_bounded(self):
+        document = scene(self.asset)
+        history = History(copy.deepcopy(document), limit=2)
+        for step in range(4):
+            changed = copy.deepcopy(history.state)
+            changed["layers"][1]["x"] = step + 1
+            history.commit(changed, f"step {step}")
+        self.assertLessEqual(len(history), 2)
+        self.assertFalse(history.can_redo)
+        self.assertTrue(history.undo())
+        self.assertTrue(history.can_redo)
+        changed = copy.deepcopy(history.state)
+        changed["layers"][1]["x"] = 9
+        history.commit(changed, "new branch")
+        self.assertFalse(history.can_redo)
+
+    def test_dirty_accuracy_and_noop_drag_coalescing(self):
+        document = scene(self.asset)
+        session = StudioSession(document)
+        self.assertFalse(session.dirty)
+        moved = reorder_layer(session.project, "title", -1)
+        session.edit(moved, "Reorder")
+        self.assertTrue(session.dirty)
+        self.assertTrue(session.undo())
+        self.assertFalse(session.dirty)
+        dragged = copy.deepcopy(session.project)
+        dragged["layers"][1]["x"] = 0.3
+        session.edit(copy.deepcopy(dragged), "Drag")
+        session.edit(copy.deepcopy(dragged), "Drag")
+        self.assertEqual(len(session.history), 1)
+        self.assertTrue(session.dirty)
+
+    def test_new_project_clears_the_previous_path(self):
+        session = StudioSession(scene(self.asset),
+                                path=self.directory / "shot.frame.json")
+        session.set_project(dict(session.project))
+        self.assertIsNone(session.path)
+
+    def test_clean_save_removes_recovery_file(self):
+        document = scene(self.asset)
+        autosave = Autosave(directory=self.directory / "recovery", interval=0)
+        session = StudioSession(document, path=self.directory / "shot.frame.json",
+                                autosave=autosave)
+        changed = copy.deepcopy(document)
+        changed["layers"][1]["x"] = 0.5
+        session.edit(changed, "Move")
+        self.assertIsNotNone(session.note_autosave())
+        self.assertTrue(session.recovery_available)
+        session.mark_saved()
+        self.assertFalse(session.recovery_available)
+        self.assertEqual(list((self.directory / "recovery").glob("*")) if
+                         (self.directory / "recovery").is_dir() else [], [])
 
 
 class ExtendedModelTests(unittest.TestCase):
