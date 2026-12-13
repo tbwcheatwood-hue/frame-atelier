@@ -15,8 +15,8 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from PIL import Image, ImageChops, ImageDraw, ImageOps
-from PySide6.QtCore import (QBuffer, QByteArray, QEvent, QIODevice, QObject, QStandardPaths,
-                            Qt, QThread, QTimer, Signal)
+from PySide6.QtCore import (QBuffer, QByteArray, QEvent, QIODevice, QObject,
+                            QStandardPaths, Qt, QThread, QTimer, Signal)
 from PySide6.QtGui import QAction, QFont, QIcon, QImage, QPixmap
 from PySide6.QtWidgets import (QAbstractSpinBox, QApplication, QCheckBox, QComboBox, QDialog,
                                QDialogButtonBox, QDoubleSpinBox, QFileDialog, QFrame,
@@ -26,7 +26,7 @@ from PySide6.QtWidgets import (QAbstractSpinBox, QApplication, QCheckBox, QCombo
                                QStyle, QTextEdit, QToolButton, QVBoxLayout, QWidget)
 
 from fa import __version__
-from fa.anim import set_track
+from fa.anim import clamp_value, normalize_track, set_track, track_for
 from fa.audio import audio_missing, probe_audio, waveform_peaks
 from fa.config import AppConfig
 from fa.contracts import aspect_size, normalize_layer, SCHEMA_VERSION
@@ -37,13 +37,18 @@ from fa.model import (ProjectError, effective_locked, load_project, migrate_proj
                       missing_assets, package_project, relink_asset, save_project)
 from fa.render import (ExportCancelled, RenderQueue, Renderer, export_range, export_still,
                        export_video, export_mp4)
+from fa.playback import AudioPlayer, PlaybackClock
 from fa.repos import RepoManager
+from fa.state.projects import ProjectHistory
 from fa.state.session import StudioSession
 from fa.state.versions import VersionStore
 from fa.ui import (CanvasView, GenPanel, Inspector, LayersPanel, LLMPanel, MaskPad,
                    RepoPanel, SettingsDialog, Timeline, Toolbar)
+from fa.ui.camera_dialog import CameraKeysDialog
 from fa.ui.export_dialog import ExportDialog
+from fa.ui.keytrack import KeyframeTrack
 from fa.ui.versions_dialog import VersionsDialog
+from fa.ui.welcome_dialog import RecoveryDialog, WelcomeDialog
 
 STYLE = """
 QWidget {background:#0f171c; color:#e7e4d8; font-family:'DejaVu Sans'; font-size:12px}
@@ -123,6 +128,31 @@ def button(text, handler, parent=None):
     return widget
 
 
+def _mask_source(path):
+    """Return a still as RGBA plus a pad-sized preview pixmap."""
+    with Image.open(path) as original:
+        if original.width * original.height > 32_000_000:
+            raise ValueError("Still exceeds 32 MP.")
+        image = ImageOps.exif_transpose(original).convert("RGBA")
+    preview = image.copy()
+    preview.thumbnail((900, 600))
+    bits = preview.tobytes()
+    pixmap = QPixmap.fromImage(QImage(bits, preview.width, preview.height,
+                                      preview.width * 4,
+                                      QImage.Format.Format_RGBA8888).copy())
+    return image, pixmap
+
+
+def _masked_image(image, points):
+    """Return a copy of ``image`` that keeps the normalized polygon."""
+    mask = Image.new("L", image.size)
+    ImageDraw.Draw(mask).polygon(
+        [(float(u) * image.width, float(v) * image.height) for u, v in points], fill=255)
+    masked = image.copy()
+    masked.putalpha(ImageChops.multiply(image.getchannel("A"), mask))
+    return masked
+
+
 class PreviewBridge(QObject):
     ready = Signal(object, object)
 
@@ -142,7 +172,7 @@ class ExportJob(QObject):
     finished = Signal(str)
     failed = Signal(str)
 
-    def __init__(self, project, path, size, backend, start=0.0, end=None):
+    def __init__(self, project, path, size, backend, start=0.0, end=None, workers=0):
         super().__init__()
         self.project = project
         self.path = path
@@ -150,6 +180,7 @@ class ExportJob(QObject):
         self.backend = backend
         self.start = start
         self.end = end
+        self.workers = workers
         self.cancel = __import__("threading").Event()
 
     def run(self):
@@ -157,7 +188,7 @@ class ExportJob(QObject):
             export_video(self.project, self.path, *self.size,
                          progress=lambda value: self.progress.emit(int(value * 100)),
                          cancel=self.cancel, backend=self.backend,
-                         start=self.start, end=self.end)
+                         start=self.start, end=self.end, workers=self.workers)
         except ExportCancelled:
             self.failed.emit("Export canceled.")
         except Exception as exc:  # reported to the UI thread
@@ -224,6 +255,13 @@ class Studio(QMainWindow):
         self.active_layer = None
         self.current_pixmap = None
         self._auto_fit = True
+        self.playback = PlaybackClock(self.project["duration"])
+        self.audio_player = AudioPlayer()
+        self._audio_loaded_path = None
+        self._audio_notice_shown = False
+        self._key_drag_active = False
+        self._ticking = False
+        self.project_history = ProjectHistory()
         self.preview_queue = None
         self.preview_bridge = PreviewBridge()
         self.preview_bridge.ready.connect(self._preview_ready)
@@ -378,6 +416,10 @@ class Studio(QMainWindow):
         self.camera.setFixedWidth(68)
         self.camera.valueChanged.connect(self.change_camera)
         options.addWidget(self.camera)
+        self.camera_keys_button = button("Keys…", self.camera_keys)
+        self.camera_keys_button.setToolTip(
+            "Add camera-move keys; they replace Drift during the shot.")
+        options.addWidget(self.camera_keys_button)
         cv.addLayout(options)
         self.splitter.addWidget(center)
 
@@ -476,9 +518,17 @@ class Studio(QMainWindow):
         self.splitter.setCollapsible(2, False)
         self.splitter.setSizes([58, 1010, 240])
 
+        self.keytrack = KeyframeTrack()
+        self.keytrack.setVisible(False)
+        main.addWidget(self.keytrack)
         self.timeline = Timeline()
         self.timeline.seek.connect(self.scrub.setValue)
         main.addWidget(self.timeline)
+        self.keytrack.keySelected.connect(self._key_selected)
+        self.keytrack.keyMoved.connect(self._key_moved)
+        self.keytrack.dragFinished.connect(self._key_drag_finished)
+        self.keytrack.seekRequested.connect(self.scrub.setValue)
+        self.keytrack.addRequested.connect(self._key_added_at)
         self.setCentralWidget(core)
         self.statusBar().showMessage("Offline workspace · No model required")
 
@@ -502,6 +552,9 @@ class Studio(QMainWindow):
         self.inspector.lockToggled.connect(self.set_lock)
         self.inspector.soloToggled.connect(self.set_solo)
         self.inspector.keyframesChanged.connect(self.apply_keyframes)
+        self.inspector.editMaskRequested.connect(self.edit_mask)
+        self.inspector.motion_prop.currentIndexChanged.connect(
+            lambda _: self._refresh_keytrack())
         self.inspector.seekRequested.connect(self.seek_seconds)
         self.inspector.copyRequested.connect(self.llm_panel.generate_copy)
 
@@ -576,6 +629,7 @@ class Studio(QMainWindow):
         for name, key, handler in (
                 ("New shot", "Ctrl+N", self.new),
                 ("Open project", "Ctrl+O", self.open),
+                ("Start window…", "Ctrl+Shift+O", self.start_window),
                 ("Save", "Ctrl+S", self.save),
                 ("Save as", "Ctrl+Alt+S", self.save_as),
                 ("Versions…", None, self.versions),
@@ -597,6 +651,8 @@ class Studio(QMainWindow):
                 self._audio_import_action = item
             elif name.startswith("Remove audio"):
                 self._audio_remove_action = item
+        self.recent_menu = file_menu.addMenu("Open recent")
+        self._refresh_recent_menu()
         audio_ready = bool(shutil.which("ffmpeg") and shutil.which("ffprobe"))
         if not audio_ready:
             self._audio_import_action.setEnabled(False)
@@ -691,7 +747,11 @@ class Studio(QMainWindow):
             self.statusBar().showMessage(f"Generated folder unavailable: {exc}", 6000)
         self.gen_panel.apply_project_defaults(self.project)
         self.autosave.discard(self.path)
+        self.playback.set_duration(self.project["duration"])
+        self._audio_loaded_path = None
+        self._sync_audio_player()
         self.refresh()
+        self._remember_project()
         if missing_assets(self.project):
             self.statusBar().showMessage(
                 "Some assets are missing. Select a layer and use File → Relink asset.", 9000)
@@ -716,6 +776,7 @@ class Studio(QMainWindow):
         self.update_name()
         self.inspect()
         self.render()
+        self._refresh_keytrack()
 
     def inspect(self):
         if self.updating:
@@ -730,6 +791,7 @@ class Studio(QMainWindow):
         self.inspector.set_layer(layer)
         self.inspector.set_time(self.scrub.value() / self.project["fps"])
         self.viewport.set_project(self.project, self.active_layer)
+        self._refresh_keytrack()
         if layer is not None and layer.get("locked"):
             self.statusBar().showMessage("Layer is locked; unlock it to edit.", 4000)
 
@@ -791,6 +853,7 @@ class Studio(QMainWindow):
         self._commit_pending()
         self.mark_dirty()
         self.inspector.refresh_motion()
+        self._refresh_keytrack()
         self.render()
 
     def seek_seconds(self, seconds):
@@ -904,23 +967,55 @@ class Studio(QMainWindow):
         except (ValueError, OSError) as exc:
             self.err(exc)
 
-    def _offer_recovery(self, filename):
+    def _newer_autosave(self, filename):
+        """Return the autosave path when it is newer than the project file."""
+        target = self.autosave.path_for(filename)
         try:
-            target = self.autosave.path_for(filename)
             if target.is_file() and target.stat().st_mtime > Path(filename).stat().st_mtime:
-                answer = QMessageBox.question(
-                    self, "Recover autosave", "A newer autosave was found. Restore it?",
-                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
-                if answer == QMessageBox.StandardButton.Yes:
-                    project = self.autosave.load(filename)
-                    if project is not None:
-                        self.load(project, filename)
-                        self.dirty = True
-                        self.update_name()
-                        return True
+                return target
         except OSError as exc:
             self.statusBar().showMessage(f"Autosave check failed: {exc}", 6000)
-        return False
+        return None
+
+    def _ask_recovery(self, filename, target) -> str:
+        """Show the recovery prompt and return restore, discard, keep or cancel."""
+        dialog = RecoveryDialog(filename, target, self)
+        dialog.exec()
+        return dialog.choice or "cancel"
+
+    def _discard_autosave(self, filename) -> None:
+        try:
+            self.autosave.discard(filename)
+        except OSError as exc:
+            self.statusBar().showMessage(f"Autosave removal failed: {exc}", 6000)
+
+    def _load_recovered(self, target, filename) -> None:
+        """Load an autosave; ``filename`` is None for an unsaved copy."""
+        try:
+            project = load_project(target, migrate=True)
+        except (OSError, ValueError) as exc:
+            self.err(exc)
+            return
+        self.load(project, filename)
+        self.dirty = True
+        self.update_name()
+        self.statusBar().showMessage(
+            "Recovered the autosave" if filename
+            else "Recovered the autosave as an unsaved copy", 7000)
+
+    def _offer_recovery(self, filename) -> bool:
+        """Ask about a newer autosave. True means stop opening the file."""
+        target = self._newer_autosave(filename)
+        if target is None:
+            return False
+        choice = self._ask_recovery(filename, target)
+        if choice == "cancel":
+            return True
+        if choice == "discard":
+            self._discard_autosave(filename)
+            return False
+        self._load_recovered(target, filename if choice == "restore" else None)
+        return True
 
     def recover_autosave(self):
         target = self.autosave.path_for(self.path)
@@ -941,6 +1036,267 @@ class Studio(QMainWindow):
         self.dirty = True
         self.update_name()
         self.statusBar().showMessage(f"Recovered {target.name}", 6000)
+
+    # -- recent projects, start window and recovery --------------------
+
+    def _refresh_recent_menu(self):
+        if not hasattr(self, "recent_menu"):
+            return
+        self.recent_menu.clear()
+        try:
+            records = self.project_history.records()
+        except OSError as exc:
+            self.statusBar().showMessage(f"Recent projects: {exc}", 6000)
+            records = []
+        if not records:
+            empty = self.recent_menu.addAction("No recent projects")
+            empty.setEnabled(False)
+            return
+        for record in records:
+            path = record.get("path") or ""
+            title = record.get("title") or Path(path).stem
+            item = self.recent_menu.addAction(title)
+            item.setToolTip(path)
+            item.triggered.connect(lambda _=False, target=path: self.open_path(target))
+        self.recent_menu.addSeparator()
+        clear = self.recent_menu.addAction("Clear list")
+        clear.triggered.connect(self._clear_recent)
+
+    def _clear_recent(self):
+        try:
+            for record in self.project_history.records():
+                self.project_history.remove(record["path"])
+        except OSError as exc:
+            self.statusBar().showMessage(f"Recent projects: {exc}", 6000)
+            return
+        self._refresh_recent_menu()
+
+    def _remember_project(self, thumb=None):
+        """Record the current file in the recent list, keeping its picture."""
+        if not self.path:
+            return
+        try:
+            current = str(Path(self.path).expanduser().resolve())
+        except (OSError, RuntimeError, ValueError):
+            current = str(Path(self.path).expanduser())
+        existing = next((record for record in self.project_history.records()
+                         if record.get("path") == current), {})
+        try:
+            self.project_history.add(self.path, self.project.get("title", ""),
+                                     thumb if thumb is not None
+                                     else existing.get("thumb", ""))
+        except OSError as exc:
+            self.statusBar().showMessage(f"Recent projects: {exc}", 6000)
+            return
+        self._refresh_recent_menu()
+
+    def _save_project_thumbnail(self):
+        pixmap = self.current_pixmap
+        if pixmap is None or pixmap.isNull() or not self.path:
+            return None
+        fd, temp = tempfile.mkstemp(prefix=".fa-thumb-", suffix=".png")
+        os.close(fd)
+        try:
+            if not pixmap.save(temp, "PNG"):
+                return None
+            return self.project_history.save_thumbnail(temp, self.path) or None
+        finally:
+            Path(temp).unlink(missing_ok=True)
+
+    def open_path(self, path):
+        """Open a project from the recent list or the start window."""
+        filename = str(path or "")
+        if not filename:
+            return
+        self.pause()
+        if not self.confirm():
+            return
+        try:
+            project = load_project(filename, migrate=True)
+        except (OSError, ValueError) as exc:
+            self.err(exc)
+            self.project_history.remove(filename)
+            self._refresh_recent_menu()
+            return
+        if self._offer_recovery(filename):
+            return
+        self.load(project, filename)
+
+    def start_window(self):
+        """Show the recent-project browser."""
+        self.pause()
+        self._refresh_recent_menu()
+        dialog = WelcomeDialog(self.project_history, self)
+        dialog.openRequested.connect(lambda path: (dialog.accept(), self.open_path(path)))
+        dialog.browseRequested.connect(lambda: (dialog.accept(), self.open()))
+        dialog.demoRequested.connect(lambda: (dialog.accept(), self.reset_demo()))
+        dialog.exec()
+
+    def startup_checks(self):
+        """Offer recovery for the last project, so a crash never loses work."""
+        try:
+            records = self.project_history.records()
+        except OSError as exc:
+            self.statusBar().showMessage(f"Recent projects: {exc}", 6000)
+            return
+        if not records:
+            return
+        path = Path(records[0]["path"])
+        if not path.is_file():
+            return
+        target = self._newer_autosave(path)
+        if target is None:
+            return
+        choice = self._ask_recovery(path, target)
+        if choice == "cancel":
+            return
+        if choice == "discard":
+            self._discard_autosave(path)
+            return
+        self._load_recovered(target, path if choice == "restore" else None)
+
+    # -- motion track, camera keys and masks ---------------------------
+
+    def _motion_prop(self):
+        return self.inspector.motion_prop.currentData() or "x"
+
+    def _refresh_keytrack(self):
+        if not hasattr(self, "keytrack"):
+            return
+        layer = self.active()
+        prop = self._motion_prop()
+        keys = track_for(layer, prop) if layer is not None else []
+        self.keytrack.set_track(prop, keys, self.project["duration"],
+                                self.project["fps"], self.scrub.value())
+        self.keytrack.setVisible(layer is not None and layer.get("kind") != "group")
+
+    def _key_selected(self, prop, index):
+        self.inspector.focus_key(prop, index)
+
+    def _key_moved(self, prop, index, seconds):
+        layer = self.active()
+        if layer is None or not self._editable(layer):
+            return
+        track = track_for(layer, prop)
+        if not 0 <= index < len(track):
+            return
+        moment = max(0.0, min(float(seconds), float(self.project["duration"])))
+        entry = dict(track[index])
+        entry["t"] = round(moment, 3)
+        track[index] = entry
+        track.sort(key=lambda item: item["t"])
+        if not self._key_drag_active:
+            self.remember("Move key")
+            self._key_drag_active = True
+        layer["keyframes"] = set_track(layer, prop, track)
+        self.mark_dirty()
+        self.inspector.refresh_motion()
+        self.render_async()
+
+    def _key_drag_finished(self):
+        if self._key_drag_active:
+            self._key_drag_active = False
+            self._commit_pending()
+            self.render()
+
+    def _key_added_at(self, seconds):
+        layer = self.active()
+        if layer is None or not self._editable(layer):
+            return
+        prop = self._motion_prop()
+        moment = round(max(0.0, min(float(seconds), float(self.project["duration"]))), 3)
+        track = track_for(layer, prop)
+        existing = next((item for item in track if abs(item["t"] - moment) < 0.0005), None)
+        base = 1.0 if prop in ("scale", "opacity") else 0.0
+        value = clamp_value(prop, existing["v"] if existing else layer.get(prop, base))
+        kept = [item for item in track if abs(item["t"] - moment) >= 0.0005]
+        kept.append({"t": moment, "v": round(value, 6),
+                     "ease": existing["ease"] if existing else "ease_in_out"})
+        kept.sort(key=lambda item: item["t"])
+        self.remember("Add key")
+        layer["keyframes"] = set_track(layer, prop, kept)
+        self._commit_pending()
+        self.mark_dirty()
+        self.inspector.refresh_motion()
+        self._refresh_keytrack()
+        self.render()
+
+    def camera_keys(self):
+        """Edit the project camera-move keys as one undo step."""
+        dialog = CameraKeysDialog(self.project.get("camera_keys") or [],
+                                  self.project.get("camera", 1.0),
+                                  self.scrub.value() / max(1, self.project["fps"]),
+                                  self.project["duration"], self)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        keys = normalize_track(dialog.keys())
+        if keys == normalize_track(self.project.get("camera_keys")):
+            return
+        self.remember("Camera move")
+        if keys:
+            self.project["camera_keys"] = keys
+        else:
+            self.project.pop("camera_keys", None)
+        self._commit_pending()
+        self.mark_dirty()
+        self.render()
+        self.statusBar().showMessage(
+            f"Camera move: {len(keys)} key(s)" if keys else "Camera move cleared", 5000)
+
+    def edit_mask(self):
+        """Reopen a stored cutout polygon and rebuild the masked image."""
+        layer = self.active()
+        if layer is None or layer.get("kind") != "image":
+            self.statusBar().showMessage("Select a still layer first.", 4000)
+            return
+        polygon = layer.get("mask_polygon")
+        source_path = layer.get("mask_source") or layer.get("path")
+        if not polygon:
+            self.statusBar().showMessage("This layer has no stored mask points.", 5000)
+            return
+        try:
+            image, pixmap = _mask_source(source_path)
+        except (OSError, ValueError, Image.DecompressionBombError) as exc:
+            self.err(exc)
+            return
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Edit mask points")
+        layout = QVBoxLayout(dialog)
+        layout.addWidget(QLabel("Click to add points. Click OK to rebuild the cutout."))
+        pad = MaskPad(pixmap, polygon)
+        layout.addWidget(pad)
+        box = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok
+                               | QDialogButtonBox.StandardButton.Cancel)
+        box.accepted.connect(dialog.accept)
+        box.rejected.connect(dialog.reject)
+        layout.addWidget(box)
+        if not dialog.exec() or len(pad.points) < 3:
+            return
+        bounds = pad.bounds()
+        if bounds.width() <= 0 or bounds.height() <= 0:
+            self.err("The mask pad has no usable area.")
+            return
+        points = [((point.x() - bounds.x()) / bounds.width(),
+                   (point.y() - bounds.y()) / bounds.height()) for point in pad.points]
+        try:
+            masked = _masked_image(image, points)
+            target = Path(layer.get("path") or "")
+            folder = target.parent if target.parent.is_dir() else Path(
+                QStandardPaths.writableLocation(
+                    QStandardPaths.StandardLocation.AppDataLocation)) / "cutouts"
+            folder.mkdir(parents=True, exist_ok=True)
+            filename = folder / (uuid.uuid4().hex + ".png")
+            masked.save(filename)
+        except (OSError, ValueError, Image.DecompressionBombError) as exc:
+            self.err(exc)
+            return
+        self.remember("Edit mask")
+        layer["path"] = str(filename)
+        layer["mask_source"] = str(source_path)
+        layer["mask_polygon"] = [[round(u, 6), round(v, 6)] for u, v in points]
+        self._commit_pending()
+        self.refresh()
+        self.statusBar().showMessage("Mask points updated", 5000)
 
     def save(self):
         if not self.path:
@@ -963,6 +1319,7 @@ class Studio(QMainWindow):
             self.statusBar().showMessage(f"Generated folder unavailable: {exc}", 6000)
         self.update_name()
         self.statusBar().showMessage("Project saved", 4000)
+        self._remember_project(self._save_project_thumbnail())
         return True
 
     def save_as(self):
@@ -1247,15 +1604,7 @@ class Studio(QMainWindow):
             return
         self.pause()
         try:
-            with Image.open(layer["path"]) as original:
-                if original.width * original.height > 32_000_000:
-                    raise ValueError("Still exceeds 32 MP.")
-                preview = ImageOps.exif_transpose(original).convert("RGBA")
-                preview.thumbnail((900, 600))
-            bits = preview.tobytes()
-            pixmap = QPixmap.fromImage(
-                QImage(bits, preview.width, preview.height, preview.width * 4,
-                       QImage.Format.Format_RGBA8888).copy())
+            image, pixmap = _mask_source(layer["path"])
         except (OSError, ValueError, Image.DecompressionBombError) as exc:
             self.err(exc)
             return
@@ -1274,25 +1623,24 @@ class Studio(QMainWindow):
         if not dialog.exec() or len(pad.points) < 3:
             return
         bounds = pad.bounds()
+        if bounds.width() <= 0 or bounds.height() <= 0:
+            self.err("The mask pad has no usable area.")
+            return
+        points = [((point.x() - bounds.x()) / bounds.width(),
+                   (point.y() - bounds.y()) / bounds.height()) for point in pad.points]
         try:
-            with Image.open(layer["path"]) as original:
-                image = ImageOps.exif_transpose(original).convert("RGBA")
-            mask = Image.new("L", image.size)
-            ImageDraw.Draw(mask).polygon(
-                [((point.x() - bounds.x()) * image.width / bounds.width(),
-                  (point.y() - bounds.y()) * image.height / bounds.height())
-                 for point in pad.points], fill=255)
-            image.putalpha(ImageChops.multiply(image.getchannel("A"), mask))
+            masked = _masked_image(image, points)
             base = (Path(self.path).parent / "frame-assets" if self.path
                     else Path(QStandardPaths.writableLocation(
                         QStandardPaths.StandardLocation.AppDataLocation)) / "cutouts")
             base.mkdir(parents=True, exist_ok=True)
             filename = base / (uuid.uuid4().hex + ".png")
-            image.save(filename)
+            masked.save(filename)
             self.remember()
-            cutout = normalize_layer(dict(layer, id=uuid.uuid4().hex,
-                                          name=layer["name"] + " cutout",
-                                          path=str(filename)))
+            cutout = normalize_layer(dict(
+                layer, id=uuid.uuid4().hex, name=layer["name"] + " cutout",
+                path=str(filename), mask_source=str(layer["path"]),
+                mask_polygon=[[round(u, 6), round(v, 6)] for u, v in points]))
             self.project["layers"].insert(self.project["layers"].index(layer) + 1, cutout)
             self.active_layer = cutout["id"]
             self.refresh()
@@ -1449,29 +1797,70 @@ class Studio(QMainWindow):
     def toggle_play(self):
         if self.timer.isActive():
             self.pause()
-        else:
-            self.base_frame = self.scrub.value()
-            self.t0 = time.monotonic()
-            self.timer.start()
-            self.play_btn.setText("Pause")
+            return
+        seconds = self.scrub.value() / max(1, self.project["fps"])
+        self.playback.set_duration(self.project["duration"])
+        self.playback.start(seconds)
+        self._play_audio(seconds)
+        self.timer.start()
+        self.play_btn.setText("Pause")
 
     def pause(self):
         self.timer.stop()
+        self.playback.stop()
+        self.audio_player.pause()
         self.play_btn.setText("Play")
 
     def restart(self):
         self.scrub.setValue(0)
         if self.timer.isActive():
-            self.t0 = time.monotonic()
-            self.base_frame = 0
+            self.playback.seek(0.0)
+            self._play_audio(0.0)
 
     def tick(self):
-        frame = self.base_frame + int((time.monotonic() - self.t0) * self.project["fps"])
-        self.scrub.setValue(frame % (self.scrub.maximum() + 1))
+        frame = self.playback.frame(self.project["fps"], self.scrub.maximum() + 1)
+        if frame == self.scrub.value():
+            return
+        self._ticking = True
+        try:
+            self.scrub.setValue(frame)
+        finally:
+            self._ticking = False
+
+    def _play_audio(self, seconds):
+        """Start the project track at the playhead when a device exists."""
+        self._sync_audio_player()
+        audio = self.project.get("audio")
+        if isinstance(audio, dict) and audio.get("path"):
+            self.audio_player.play(seconds)
+
+    def _sync_audio_player(self):
+        """Load or unload the project track and copy its volume and mute."""
+        audio = self.project.get("audio") if isinstance(self.project, dict) else None
+        path = audio.get("path") if isinstance(audio, dict) else None
+        if path != self._audio_loaded_path:
+            self._audio_loaded_path = path
+            if path:
+                self.audio_player.load(path)
+            else:
+                self.audio_player.stop()
+        if isinstance(audio, dict):
+            self.audio_player.set_volume(float(audio.get("volume", 1.0) or 0.0))
+            self.audio_player.set_muted(bool(audio.get("muted")))
+        if path and not self.audio_player.available() and not self._audio_notice_shown:
+            self._audio_notice_shown = True
+            self.statusBar().showMessage(
+                "Playback is silent: " + (self.audio_player.status or "no audio output"),
+                8000)
 
     def frame_change(self, _):
-        if not self.updating:
-            self._schedule_render()
+        if self.updating:
+            return
+        if self.timer.isActive() and not self._ticking:
+            seconds = self.scrub.value() / max(1, self.project["fps"])
+            self.playback.seek(seconds)
+            self._play_audio(seconds)
+        self._schedule_render()
 
     def _schedule_render(self):
         """Coalesce rapid slider/playback changes into one preview render."""
@@ -1498,6 +1887,7 @@ class Studio(QMainWindow):
         self.timeline.rows = [(layer["name"], layer.get("visible", True), layer["kind"])
                               for layer in reversed(self.project["layers"])]
         self.timeline.update()
+        self._refresh_keytrack()
         try:
             size = self._preview_size()
             image = self.renderer.render(self.project, seconds, *size).convert("RGB")
@@ -1887,7 +2277,7 @@ class Studio(QMainWindow):
         self.progress.setValue(0)
         self.thread = QThread(self)
         self.job = ExportJob(copy.deepcopy(self.project), filename, size, self.backend,
-                             start=first, end=last)
+                             start=first, end=last, workers=0)
         self.job.moveToThread(self.thread)
         self.thread.started.connect(self.job.run)
         self.job.progress.connect(self.progress.setValue)
@@ -2015,6 +2405,7 @@ class Studio(QMainWindow):
             return
         self.pause()
         self._render_scheduled = False
+        self._shutdown_step("audio player", self.audio_player.stop)
         self._shutdown_step("autosave removal", lambda: self.autosave.discard(self.path))
         self._prop_timer.stop()
         if self.preview_queue is not None:
@@ -2069,4 +2460,5 @@ def main():
         except (ValueError, OSError) as exc:
             window.err(exc)
     window.show()
+    window.startup_checks()
     sys.exit(app.exec())

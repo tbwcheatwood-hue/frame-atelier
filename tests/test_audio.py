@@ -16,7 +16,8 @@ from pathlib import Path
 
 from PIL import Image
 
-from fa.audio import audio_missing, mux_plan, probe_audio, waveform_peaks
+from fa.audio import (audio_missing, mix_plan, mux_plan, probe_audio,
+                      waveform_peaks)
 from fa.model import (ProjectError, load_project, package_project, save_project,
                       validate_project)
 from fa.render import export_video
@@ -198,6 +199,106 @@ class AudioSchemaTests(unittest.TestCase):
         self.assertEqual(Path(document["audio"]["path"]),
                          extracted / "assets" / "tone.wav")
         self.assertTrue((extracted / "assets" / "tone.wav").is_file())
+
+
+@unittest.skipUnless(shutil.which("ffprobe"), "ffprobe is required")
+class MixPlanTests(unittest.TestCase):
+    """The per-layer audio mix graph, checked with real clips."""
+
+    def setUp(self):
+        work = tempfile.TemporaryDirectory()
+        self.addCleanup(work.cleanup)
+        self.directory = Path(work.name)
+        self.image = self.directory / "plate.png"
+        Image.new("RGB", (32, 18), (20, 40, 60)).save(self.image)
+        self.clip = self.directory / "sound.mp4"
+        subprocess.run(
+            ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+             "-f", "lavfi", "-i", "testsrc2=size=64x36:rate=8:duration=1",
+             "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=1",
+             "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
+             "-c:a", "aac", "-shortest", str(self.clip)],
+            check=True, timeout=120)
+        self.silent = self.directory / "silent.mp4"
+        subprocess.run(
+            ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+             "-f", "lavfi", "-i", "testsrc2=size=64x36:rate=8:duration=1",
+             "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
+             str(self.silent)],
+            check=True, timeout=120)
+
+    def project(self, **changes):
+        layer = dict(id="clip", name="Clip", kind="video", path=str(self.clip),
+                     visible=True, opacity=1, depth=0, x=0, y=0, scale=1,
+                     fps=8, loop_mode="loop", trim_in=0, trim_out=0.5,
+                     audio_volume=0.5, audio_muted=False, audio_fade=0.1)
+        layer.update(changes)
+        return {"version": 1, "title": "Mix", "duration": 1.0, "fps": 8,
+                "camera": 0, "layers": [layer]}
+
+    def test_layer_audio_is_trimmed_faded_and_mixed(self):
+        plan = mix_plan(self.project(), ".mp4", 0.0, 0.5, 0.5)
+        self.assertIsNotNone(plan)
+        self.assertEqual(len(plan["inputs"]), 1)
+        self.assertEqual(plan["inputs"][0][:2], ["-ss", "0.000000"])
+        graph = plan["filter_complex"]
+        self.assertIn("[1:a]", graph)
+        self.assertIn("volume=0.5000", graph)
+        self.assertIn("afade=t=in", graph)
+        self.assertIn("afade=t=out", graph)
+        self.assertIn("amix=inputs=1", graph)
+        self.assertIn("[aout]", graph)
+        self.assertEqual(plan["codec_args"][:2], ["-c:a", "aac"])
+        self.assertAlmostEqual(plan["span"], 0.5)
+
+    def test_mix_includes_the_project_track_and_layer_sound(self):
+        track = self.directory / "tone.wav"
+        write_wav(track)
+        document = self.project()
+        document["audio"] = {"path": str(track), "offset": 0.0, "volume": 0.8,
+                             "muted": False}
+        plan = mix_plan(document, ".mp4", 0.0, 0.5, 0.5)
+        self.assertIsNotNone(plan)
+        self.assertEqual(len(plan["inputs"]), 2)
+        graph = plan["filter_complex"]
+        self.assertIn("[1:a]", graph)
+        self.assertIn("[2:a]", graph)
+        self.assertIn("amix=inputs=2", graph)
+        self.assertIn("alimiter", graph)
+
+    def test_silent_sources_return_no_plan(self):
+        self.assertIsNone(mix_plan(self.project(audio_muted=True), ".mp4", 0, .5, .5))
+        self.assertIsNone(mix_plan(self.project(audio_volume=0), ".mp4", 0, .5, .5))
+        self.assertIsNone(mix_plan(self.project(visible=False), ".mp4", 0, .5, .5))
+        self.assertIsNone(mix_plan(self.project(path=str(self.silent)),
+                                   ".mp4", 0, .5, .5))
+        self.assertIsNone(mix_plan(self.project(path=str(self.directory / "gone.mp4")),
+                                   ".mp4", 0, .5, .5))
+        self.assertIsNone(mix_plan(self.project(), ".gif", 0, .5, .5))
+        self.assertIsNone(mix_plan(self.project(), ".mp4", 0.5, 0.5, 0.5))
+
+    def test_layer_audio_outside_its_span_is_skipped(self):
+        document = self.project(trim_out=0.25)
+        self.assertIsNone(mix_plan(document, ".mp4", 0.4, 0.9, 0.5))
+        inside = mix_plan(document, ".mp4", 0.0, 0.25, 0.25)
+        self.assertIsNotNone(inside)
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "FFmpeg is required")
+    def test_the_graph_is_valid_for_a_real_encode(self):
+        plan = mix_plan(self.project(), ".mp4", 0.0, 0.5, 0.5)
+        target = self.directory / "mixed.mp4"
+        args = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+                "-f", "lavfi", "-i", "color=c=navy:s=96x54:d=0.5:r=8"]
+        for item in plan["inputs"]:
+            args += item
+        args += ["-filter_complex", plan["filter_complex"],
+                 "-map", "0:v", "-map", "[aout]", *plan["codec_args"],
+                 "-shortest", str(target)]
+        subprocess.run(args, check=True, timeout=120)
+        kinds = [stream["codec_type"] for stream in probe_streams(target)]
+        self.assertEqual(kinds.count("video"), 1)
+        self.assertEqual(kinds.count("audio"), 1)
+        self.assertAlmostEqual(probe_duration(target), 0.5, delta=0.15)
 
 
 @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"),

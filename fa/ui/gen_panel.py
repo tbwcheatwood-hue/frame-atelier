@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import concurrent.futures
+from dataclasses import replace
 import shutil
 import subprocess
 import sys
@@ -10,8 +11,8 @@ import tempfile
 import time
 from pathlib import Path
 
-from PySide6.QtCore import QObject, QTimer, Qt, Signal
-from PySide6.QtGui import QPixmap
+from PySide6.QtCore import QObject, QSize, QTimer, Qt, Signal
+from PySide6.QtGui import QIcon, QPixmap
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDoubleSpinBox, QFormLayout, QFrame,
                                QGridLayout, QHBoxLayout, QLabel, QLineEdit, QListWidget,
                                QListWidgetItem, QPlainTextEdit, QPushButton, QScrollArea,
@@ -192,6 +193,9 @@ class GenPanel(QFrame):
         self._loras_busy = False
         self._enhance_busy = False
         self._enhance_done_for = None
+        self._seed_applied = None
+        self._thumb_cache = {}
+        self._compare_buttons = []
         self._executor = concurrent.futures.ThreadPoolExecutor(
             max_workers=1, thread_name_prefix="fa-gen-test")
         self._test_bridge = _TestBridge(self)
@@ -279,6 +283,22 @@ class GenPanel(QFrame):
         self.image_enhance = QPushButton("Enhance with LM Studio")
         self.image_enhance.clicked.connect(lambda: self.enhanceRequested.emit("t2i"))
         primary.addRow(self.image_enhance)
+        variations = QHBoxLayout()
+        variations.setSpacing(6)
+        self.image_variations = QSpinBox()
+        self.image_variations.setRange(1, 4)
+        self.image_variations.setValue(1)
+        self.image_variations.setFixedWidth(48)
+        self.image_variations.setToolTip(
+            "Generate 2 to 4 takes with different seeds in one click.")
+        self.image_seed_lock = QCheckBox("Lock seed")
+        self.image_seed_lock.setToolTip(
+            "After a job finishes, copy its seed into the Seed field.")
+        variations.addWidget(QLabel("Variations"))
+        variations.addWidget(self.image_variations)
+        variations.addWidget(self.image_seed_lock)
+        variations.addStretch(1)
+        primary.addRow(variations)
         layout.addLayout(primary)
 
         self.image_advanced_toggle = self._advanced_toggle("Advanced · negative, model, sampling, canvas")
@@ -545,6 +565,17 @@ class GenPanel(QFrame):
         self.job_preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.job_preview.setObjectName("viewport")
         layout.addWidget(self.job_preview)
+        compare_title = QLabel("COMPARE")
+        compare_title.setObjectName("sectiontitle")
+        layout.addWidget(compare_title)
+        self.compare_row = QHBoxLayout()
+        self.compare_row.setSpacing(6)
+        self.compare_placeholder = QLabel("No image results to compare.")
+        self.compare_placeholder.setObjectName("scene")
+        self.compare_placeholder.setWordWrap(True)
+        self.compare_row.addWidget(self.compare_placeholder)
+        self.compare_row.addStretch(1)
+        layout.addLayout(self.compare_row)
         self.video_preview = VideoPreview()
         layout.addWidget(self.video_preview)
         buttons = QHBoxLayout()
@@ -819,21 +850,43 @@ class GenPanel(QFrame):
             except ValueError as exc:
                 self.status.setText(str(exc))
                 return
+        requests = [request]
+        if not video:
+            try:
+                count = max(1, min(4, int(self.image_variations.value())))
+            except (TypeError, ValueError):
+                count = 1
+            if count > 1:
+                requests = []
+                for index in range(count):
+                    # A fixed seed walks forward so the takes differ; a random
+                    # seed stays random and the backend chooses each one.
+                    seed = request.seed + index if request.seed >= 0 else -1
+                    requests.append(replace(request, seed=seed))
         if callable(self.pre_generate):
             try:
                 self.pre_generate(mode)
             except Exception as exc:
                 # The VRAM handoff is optional; the job can still run.
                 self._show_error(f"Pre-generation handoff failed: {exc}")
+        jobs = []
         try:
-            job = self.queue.submit(request, settings)
+            for item in requests:
+                jobs.append(self.queue.submit(item, settings))
         except Exception as exc:
             self._show_error(f"Could not queue the {mode.upper()} job: {exc}")
             return
-        self._selected_job = job.id
+        if not jobs:
+            return
+        self._selected_job = jobs[-1].id
         self.tabs.setCurrentIndex(2)
-        self.status.setText(f"Queued {mode.upper()} job")
         self.refresh_jobs()
+        # Set the count after the queue refresh so the progress line from the
+        # first job does not replace it in the same click.
+        if len(jobs) == 1:
+            self.status.setText(f"Queued {mode.upper()} job")
+        else:
+            self.status.setText(f"Queued {len(jobs)} {mode.upper()} variations")
 
     def _emit_result(self, signal):
         job = self.queue.get(self._selected_job) if self._selected_job else None
@@ -845,6 +898,100 @@ class GenPanel(QFrame):
     def _cancel_job(self):
         if self._selected_job:
             self.queue.cancel(self._selected_job)
+
+    def _apply_seed_lock(self, jobs):
+        """Copy the latest finished job's seed into its field, once per job."""
+        if not self.image_seed_lock.isChecked():
+            return
+        latest = None
+        for job in jobs:
+            if job.status != "done" or job.request is None:
+                continue
+            if job.request.mode not in ("t2i", "i2i", "t2v", "i2v"):
+                continue
+            seed = job.request.seed
+            if not isinstance(seed, int) or seed < 0:
+                continue
+            if latest is None or job.created > latest.created:
+                latest = job
+        if latest is None or latest.id == self._seed_applied:
+            return
+        spin = (self.video_seed if latest.request.mode in ("t2v", "i2v")
+                else self.image_seed)
+        if spin.value() != latest.request.seed:
+            spin.setValue(int(latest.request.seed))
+        self._seed_applied = latest.id
+
+    def _clear_compare(self):
+        """Drop the take buttons but keep the reusable placeholder."""
+        while self.compare_row.count():
+            item = self.compare_row.takeAt(0)
+            widget = item.widget()
+            if widget is not None and widget is not self.compare_placeholder:
+                widget.deleteLater()
+        self._compare_buttons = []
+
+    def _result_pixmap(self, path):
+        cached = self._thumb_cache.get(path)
+        if cached is not None:
+            return cached
+        pixmap = QPixmap(str(path))
+        if pixmap.isNull():
+            return None
+        thumb = pixmap.scaled(96, 54, Qt.AspectRatioMode.KeepAspectRatio,
+                              Qt.TransformationMode.SmoothTransformation)
+        self._thumb_cache[path] = thumb
+        return thumb
+
+    def _refresh_compare(self, job):
+        """Rebuild the compare strip for the selected job's still results."""
+        self._clear_compare()
+        images, videos = [], []
+        if job is not None:
+            for path in job.results:
+                text = str(path)
+                suffix = Path(text).suffix.lower()
+                if suffix in (".png", ".jpg", ".jpeg", ".webp", ".bmp"):
+                    images.append(text)
+                elif suffix in (".mp4", ".webm", ".gif"):
+                    videos.append(text)
+        if not images or videos:
+            # A clip job has no stills to compare; keep the row honest.
+            self.compare_placeholder.setText(
+                "No image results to compare." if job is not None and not images
+                else "Select a finished still job to compare its takes.")
+            self.compare_row.addWidget(self.compare_placeholder)
+            self.compare_row.addStretch(1)
+            self._thumb_cache = {}
+            return
+        shown = images[:6]
+        self._thumb_cache = {path: thumb for path, thumb in self._thumb_cache.items()
+                             if path in shown}
+        for path in shown:
+            button = QToolButton()
+            button.setToolTip(Path(path).name)
+            button.setFixedSize(100, 58)
+            thumb = self._result_pixmap(path)
+            if thumb is None:
+                button.setText("?")
+            else:
+                button.setIcon(QIcon(thumb))
+                button.setIconSize(QSize(96, 54))
+            button.clicked.connect(lambda _=False, item=path: self._preview_image(item))
+            self.compare_row.addWidget(button)
+            self._compare_buttons.append(button)
+        self.compare_row.addStretch(1)
+
+    def _preview_image(self, path):
+        pixmap = QPixmap(str(path))
+        if pixmap.isNull():
+            self.status.setText(f"Could not read {Path(path).name}")
+            return
+        self.job_preview.setText("")
+        self.job_preview.setPixmap(pixmap.scaled(
+            self.job_preview.size(), Qt.AspectRatioMode.KeepAspectRatio,
+            Qt.TransformationMode.SmoothTransformation))
+        self.status.setText(f"Preview: {Path(path).name}")
 
     def _selected_clip(self):
         """Return the selected job and its first clip result, if any."""
@@ -1101,6 +1248,7 @@ class GenPanel(QFrame):
 
     def refresh_jobs(self):
         jobs = self.queue.jobs()
+        self._apply_seed_lock(jobs)
         current = self._selected_job or (self.jobs_list.currentItem().data(Qt.ItemDataRole.UserRole)
                                          if self.jobs_list.currentItem() else None)
         self.jobs_list.blockSignals(True)
@@ -1120,6 +1268,8 @@ class GenPanel(QFrame):
         job = self.queue.get(current) if current else None
         if job is not None:
             self._show_job(job)
+        else:
+            self._refresh_compare(None)
         if self.history_store is not None:
             records = self.history_store.records()
             if len(records) != self._seen_history:
@@ -1254,4 +1404,5 @@ class GenPanel(QFrame):
         if video and video != self._loaded_video:
             self._loaded_video = video
             self.video_preview.load(video)
+        self._refresh_compare(job)
         self._sync_enhance_controls()

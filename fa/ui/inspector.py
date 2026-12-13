@@ -8,7 +8,7 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QDoubleSpinBox, QFormLayout
                                QSizePolicy, QVBoxLayout, QWidget)
 
 from fa.anim import DEFAULT_EASE, PROP_LIMITS, clamp_value, track_for
-from fa.contracts import BLEND_MODES, default_effects
+from fa.contracts import BLEND_MODES, TEXT_ALIGN, TEXT_FONTS, default_effects
 
 TRANSFORM_SPECS = (
     ("opacity", "Opacity", 0, 1, .05, 1.0),
@@ -54,6 +54,7 @@ class Inspector(QFrame):
     copyRequested = Signal(str)
     keyframesChanged = Signal(str, list)
     seekRequested = Signal(float)
+    editMaskRequested = Signal()
 
     def __init__(self):
         super().__init__()
@@ -103,6 +104,27 @@ class Inspector(QFrame):
         self.copy_button.setToolTip("Ask LM Studio for a title or tagline for this text layer.")
         self.copy_button.clicked.connect(self._request_copy)
         content_form.addRow(self.copy_button)
+        self.text_font = QComboBox()
+        for label, name in (("Serif", "serif"), ("Sans", "sans"), ("Mono", "mono")):
+            self.text_font.addItem(label, name)
+        self.text_font.currentIndexChanged.connect(self._emit)
+        content_form.addRow("Font", self.text_font)
+        self.text_size = ScrubSpinBox(.1, 8, .05, 1.0, decimals=2)
+        self.text_size.valueChanged.connect(self._emit)
+        content_form.addRow("Size", self.text_size)
+        self.text_align = QComboBox()
+        for label, name in (("Left", "left"), ("Center", "center"), ("Right", "right")):
+            self.text_align.addItem(label, name)
+        self.text_align.currentIndexChanged.connect(self._emit)
+        content_form.addRow("Align", self.text_align)
+        self.text_color = QLineEdit("#f8daa5")
+        self.text_color.setMaxLength(7)
+        self.text_color.setPlaceholderText("#rrggbb")
+        self.text_color.editingFinished.connect(self._emit)
+        content_form.addRow("Colour", self.text_color)
+        self.text_outline = ScrubSpinBox(0, 24, .5, 2.0, decimals=1)
+        self.text_outline.valueChanged.connect(self._emit)
+        content_form.addRow("Outline", self.text_outline)
 
         self.transform_section, transform_form = self._section(body, "TRANSFORM")
         self.spins = {}
@@ -218,6 +240,22 @@ class Inspector(QFrame):
         trim_row.addWidget(self.trim_out)
         clip_form.addRow("Trim", trim_row)
 
+        self.mask_section, mask_form = self._section(body, "MASK")
+        self.mask_hint = QLabel("Feather and invert apply to the layer's alpha.")
+        self.mask_hint.setWordWrap(True)
+        self.mask_hint.setObjectName("scene")
+        mask_form.addRow(self.mask_hint)
+        self.mask_feather = ScrubSpinBox(0, 64, .5, 0.0, decimals=1)
+        self.mask_feather.valueChanged.connect(self._emit)
+        mask_form.addRow("Feather", self.mask_feather)
+        self.mask_invert = QCheckBox("Invert mask")
+        self.mask_invert.toggled.connect(self._emit)
+        mask_form.addRow(self.mask_invert)
+        self.mask_edit = QPushButton("Edit points…")
+        self.mask_edit.clicked.connect(self.editMaskRequested.emit)
+        self.mask_edit.setToolTip("Reopen the polygon with its stored points.")
+        mask_form.addRow(self.mask_edit)
+
         self.meta_section, meta_form = self._section(body, "GENERATION")
         self.meta = QLabel("Not generated")
         self.meta.setWordWrap(True)
@@ -289,6 +327,7 @@ class Inspector(QFrame):
         self.motion_section.setVisible(not group)
         self.look_section.setVisible(not group)
         self.clip_section.setVisible(video)
+        self.mask_section.setVisible(kind == "image")
         meta = bool(self._layer and isinstance(self._layer.get("generation_metadata"), dict)
                     and self._layer.get("generation_metadata"))
         self.meta_section.setVisible(bool(meta) and not group)
@@ -308,6 +347,20 @@ class Inspector(QFrame):
             for key, spin in self.spins.items():
                 spin.setValue(float(layer.get(key, spin.default)))
             self.blend.setCurrentText(str(layer.get("blend_mode", "normal")))
+            index = self.text_font.findData(str(layer.get("text_font") or "serif"))
+            self.text_font.setCurrentIndex(max(0, index))
+            self.text_size.setValue(float(layer.get("text_size") or 1.0))
+            index = self.text_align.findData(str(layer.get("text_align") or "center"))
+            self.text_align.setCurrentIndex(max(0, index))
+            self.text_color.setText(str(layer.get("text_color") or "#f8daa5"))
+            self.text_outline.setValue(float(layer.get("text_outline") or 0.0))
+            self.mask_feather.setValue(float(layer.get("mask_feather") or 0.0))
+            self.mask_invert.setChecked(bool(layer.get("mask_invert")))
+            self.mask_edit.setEnabled(bool(layer.get("mask_polygon")))
+            self.mask_hint.setText(
+                "Feather and invert apply to the layer's alpha."
+                + (" Edit points reopens the stored polygon."
+                   if layer.get("mask_polygon") else ""))
             self.video_fps.setValue(float(layer.get("fps", 24.0)))
             self.video_loop.setCurrentText(str(layer.get("loop_mode", "loop")))
             self.trim_in.setValue(float(layer.get("trim_in", 0.0) or 0.0))
@@ -360,6 +413,17 @@ class Inspector(QFrame):
         }
         if self._layer is not None and self._layer.get("kind") == "text":
             values["text"] = self.txt.text()
+            values["text_font"] = self.text_font.currentData() or "serif"
+            values["text_size"] = self.text_size.value()
+            values["text_align"] = self.text_align.currentData() or "center"
+            colour = self.text_color.text().strip().lower()
+            values["text_color"] = (colour if len(colour) == 7 and colour.startswith("#")
+                                    and all(ch in "0123456789abcdef" for ch in colour[1:])
+                                    else "#f8daa5")
+            values["text_outline"] = self.text_outline.value()
+        if self._layer is not None and self._layer.get("kind") == "image":
+            values["mask_feather"] = self.mask_feather.value()
+            values["mask_invert"] = self.mask_invert.isChecked()
         if self._layer is not None and self._layer.get("kind") == "video":
             values["fps"] = self.video_fps.value()
             values["loop_mode"] = self.video_loop.currentText()
@@ -414,6 +478,19 @@ class Inspector(QFrame):
         index = self.motion_ease.findData(entry.get("ease") or DEFAULT_EASE)
         self.motion_ease.setCurrentIndex(max(0, index))
         self._updating = was
+
+    def focus_key(self, prop, index):
+        """Select one key from the timeline track."""
+        row = self.motion_prop.findData(prop)
+        if row < 0:
+            return
+        if row != self.motion_prop.currentIndex():
+            self.motion_prop.setCurrentIndex(row)
+        self._refresh_motion()
+        track = self._prop_track(prop)
+        if 0 <= index < len(track):
+            self.motion_list.setCurrentRow(index)
+            self._load_motion_editor(track[index])
 
     def refresh_motion(self):
         """Rebuild the key list after the project changed."""

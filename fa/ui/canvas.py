@@ -106,12 +106,17 @@ class Timeline(QWidget):
 
 
 class MaskPad(QWidget):
-    """Manual polygon selection drawn on an immutable local source."""
+    """Manual polygon selection drawn on an immutable local source.
 
-    def __init__(self, img):
+    ``initial`` holds normalized points from a stored cutout. They are placed
+    once the pad has a real size, because the pad scales the image to fit.
+    """
+
+    def __init__(self, img, initial=None):
         super().__init__()
         self.img = img
         self.points = []
+        self._initial = list(initial or ())
         self.setMinimumSize(640, 370)
         self.setAccessibleName("Click polygon vertices")
 
@@ -119,6 +124,27 @@ class MaskPad(QWidget):
         size = self.img.size().scaled(self.size(), Qt.AspectRatioMode.KeepAspectRatio)
         return QRect((self.width() - size.width()) // 2, (self.height() - size.height()) // 2,
                      size.width(), size.height())
+
+    def seed(self):
+        """Place the stored points inside the image area, once."""
+        if not self._initial or self.points:
+            return
+        rect = self.bounds()
+        if rect.width() <= 0 or rect.height() <= 0:
+            return
+        self.points = [QPoint(round(rect.x() + float(u) * rect.width()),
+                              round(rect.y() + float(v) * rect.height()))
+                       for u, v in self._initial]
+        self._initial = []
+        self.update()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.seed()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.seed()
 
     def mousePressEvent(self, event):
         if event.button() != Qt.MouseButton.LeftButton:

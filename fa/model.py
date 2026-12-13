@@ -23,6 +23,8 @@ from fa.contracts import (
     KEYFRAME_LIMIT,
     KEYFRAME_PROPS,
     LOOP_MODES,
+    TEXT_ALIGN,
+    TEXT_FONTS,
     normalize_project,
 )
 
@@ -160,6 +162,73 @@ def _validate_keyframes(layer, location):
                 _fail(key_loc + ".ease", f"expected one of {', '.join(KEYFRAME_EASES)}")
 
 
+def _validate_scene_extras(layer, location):
+    """Validate the additive clip-audio, mask and text fields."""
+    volume = _optional_number(layer, "audio_volume", location)
+    if volume is not None and not 0 <= volume <= 2:
+        _fail(location + "audio_volume", "must be within 0 to 2")
+    _optional_bool(layer, "audio_muted", location)
+    fade = _optional_number(layer, "audio_fade", location)
+    if fade is not None and not 0 <= fade <= 10:
+        _fail(location + "audio_fade", "must be within 0 to 10 seconds")
+    feather = _optional_number(layer, "mask_feather", location)
+    if feather is not None and not 0 <= feather <= 64:
+        _fail(location + "mask_feather", "must be within 0 and 64 pixels")
+    _optional_bool(layer, "mask_invert", location)
+    polygon = layer.get("mask_polygon")
+    if polygon is not None:
+        if not isinstance(polygon, list) or not 3 <= len(polygon) <= 512:
+            _fail(location + "mask_polygon", "expected 3 to 512 points")
+        for index, point in enumerate(polygon):
+            if (not isinstance(point, (list, tuple)) or len(point) != 2
+                    or any(type(value) not in (int, float) or not math.isfinite(value)
+                           or not 0 <= value <= 1 for value in point)):
+                _fail(f"{location}mask_polygon[{index}]", "expected two values from 0 to 1")
+    font = layer.get("text_font")
+    if font is not None and font not in TEXT_FONTS:
+        _fail(location + "text_font", f"expected one of {', '.join(TEXT_FONTS)}")
+    size = _optional_number(layer, "text_size", location)
+    if size is not None and not 0.1 <= size <= 8:
+        _fail(location + "text_size", "must be within 0.1 and 8")
+    align = layer.get("text_align")
+    if align is not None and align not in TEXT_ALIGN:
+        _fail(location + "text_align", f"expected one of {', '.join(TEXT_ALIGN)}")
+    colour = layer.get("text_color")
+    if colour is not None:
+        if (not isinstance(colour, str) or len(colour) != 7 or not colour.startswith("#")
+                or any(ch not in "0123456789abcdefABCDEF" for ch in colour[1:])):
+            _fail(location + "text_color", "expected a #rrggbb colour")
+    outline = _optional_number(layer, "text_outline", location)
+    if outline is not None and not 0 <= outline <= 24:
+        _fail(location + "text_outline", "must be within 0 and 24 pixels")
+
+
+def _validate_camera_keys(project):
+    """Validate an optional project-level camera move track."""
+    keys = project.get("camera_keys")
+    if keys is None:
+        return
+    if not isinstance(keys, list):
+        _fail("camera_keys", "expected a list of keys")
+    if len(keys) > KEYFRAME_LIMIT:
+        _fail("camera_keys", f"expected at most {KEYFRAME_LIMIT} keys")
+    previous = None
+    for index, entry in enumerate(keys):
+        where = f"camera_keys[{index}]"
+        if not isinstance(entry, dict):
+            _fail(where, "expected an object")
+        moment = _number(entry, "t", where)
+        if not 0 <= moment <= 600:
+            _fail(where + ".t", "must be between 0 and 600 seconds")
+        if previous is not None and moment <= previous:
+            _fail(where + ".t", "key times must increase")
+        previous = moment
+        _number(entry, "v", where)
+        ease = entry.get("ease")
+        if ease is not None and ease not in KEYFRAME_EASES:
+            _fail(where + ".ease", f"expected one of {', '.join(KEYFRAME_EASES)}")
+
+
 def _validate_video(layer, location):
     path = _has_string(layer, "path", location)
     if "\x00" in path:
@@ -222,6 +291,7 @@ def validate_project(project):
         _fail("fps", "expected an integer from 1 to 120")
     _number(project, "camera", "")
     _validate_audio(project)
+    _validate_camera_keys(project)
     layers = project.get("layers")
     if not isinstance(layers, list) or len(layers) > MAX_LAYERS:
         _fail("layers", f"expected a list of at most {MAX_LAYERS} layers")
@@ -266,6 +336,7 @@ def validate_project(project):
         blend = layer.get("blend_mode")
         if blend is not None and blend not in BLEND_MODES:
             _fail(loc + "blend_mode", f"expected one of {', '.join(BLEND_MODES)}")
+        _validate_scene_extras(layer, loc)
         _validate_effects(layer, loc)
         _validate_keyframes(layer, loc)
         _validate_generation_metadata(layer, loc)

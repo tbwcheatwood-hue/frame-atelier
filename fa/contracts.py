@@ -61,7 +61,21 @@ LAYER_DEFAULTS: dict[str, Any] = {
     "blend_mode": "normal",
     "effects": {},
     "generation_metadata": None,
+    # Additive scene controls: clip sound, mask refinements and text styling.
+    "audio_volume": 1.0,
+    "audio_muted": False,
+    "audio_fade": 0.0,
+    "mask_feather": 0.0,
+    "mask_invert": False,
+    "text_font": "serif",
+    "text_size": 1.0,
+    "text_align": "center",
+    "text_color": "#f8daa5",
+    "text_outline": 2.0,
 }
+
+TEXT_FONTS = ("sans", "serif", "mono")
+TEXT_ALIGN = ("left", "center", "right")
 
 EFFECT_DEFAULTS: dict[str, Any] = {
     "blur": 0.0,
@@ -181,6 +195,29 @@ def normalize_audio(value: Any) -> dict[str, Any] | None:
     }
 
 
+def normalize_camera_keys(entries: Any) -> list[dict[str, Any]]:
+    """Clean a camera track: finite, ordered times with a known ease."""
+    if not isinstance(entries, (list, tuple)):
+        return []
+    cleaned: dict[float, dict[str, Any]] = {}
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        try:
+            moment = float(entry.get("t"))
+            value = float(entry.get("v"))
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if not math.isfinite(moment) or not math.isfinite(value):
+            continue
+        moment = round(min(600.0, max(0.0, moment)), 3)
+        ease = entry.get("ease")
+        cleaned[moment] = {"t": moment, "v": round(value, 6),
+                           "ease": ease if ease in KEYFRAME_EASES else "ease_in_out"}
+    ordered = [cleaned[key] for key in sorted(cleaned)]
+    return ordered[:KEYFRAME_LIMIT]
+
+
 def normalize_project(project: dict[str, Any]) -> dict[str, Any]:
     """Return a migrated copy of ``project`` with every additive default set."""
     if not isinstance(project, dict):
@@ -194,6 +231,7 @@ def normalize_project(project: dict[str, Any]) -> dict[str, Any]:
     defaults = project.get("generation_defaults")
     out["generation_defaults"] = dict(defaults) if isinstance(defaults, dict) else {}
     out["audio"] = normalize_audio(project.get("audio"))
+    out["camera_keys"] = normalize_camera_keys(project.get("camera_keys"))
     layers = project.get("layers")
     out["layers"] = ([normalize_layer(layer) for layer in layers]
                      if isinstance(layers, (list, tuple)) else [])

@@ -1,4 +1,4 @@
-# Frame Atelier (v0.7.0)
+# Frame Atelier (v0.8.0)
 
 A native Linux offline 2.5D shot editor, still compositor and video exporter built with PySide6, OpenGL 3.3 EGL (`moderngl`), Pillow, and FFmpeg. An optional local AI Studio adds text-to-image, image-to-image, text-to-video and image-to-video generation through ComfyUI, a local `diffusers` pipeline or a custom HTTP endpoint. A federated Asset Hub searches Wikimedia, Openverse, NASA, Library of Congress, The Met, Internet Archive, Smithsonian Open Access, third-party stock APIs and local folders, and imports image sets from a GitHub repository or a direct URL. An optional LM Studio drawer writes prompts, titles, scene direction and repo queries locally.
 
@@ -24,9 +24,17 @@ Frame Atelier opens directly onto **Stormglass Station**—a 10-second, 30 fps l
 - **Non-Destructive Compositing**: Six blend modes (**Normal**, **Multiply**, **Screen**, **Overlay**, **Soft Light**, **Add**) plus per-layer opacity, Gaussian blur, drop shadow, glow, tint and exposure. Effects and rotation stay live and reversible.
 - **Aspect Presets**: Work and export in **16:9 landscape**, **9:16 portrait**, **1:1 square** or **4:5 portrait**. The preset drives the live viewport, stills and video.
 - **High-DPI Still Export**: Supersampled 2× renders saved as PNG, WebP or JPEG in a background worker with cancellation.
-- **Video Export**: FFmpeg-backed **H.264 MP4**, **VP9 WebM** and **GIF**, rendered on a worker thread with progress and safe cancellation. During an export, each video layer is decoded in batches of up to 12 frames in one FFmpeg run, so a long shot does not start one process per frame; previews still decode one frame at a time.
+- **Video Export**: FFmpeg-backed **H.264 MP4**, **VP9 WebM** and **GIF**, rendered on a worker thread with progress and safe cancellation. Long CPU MP4/WebM exports without an audible track split the frames across worker processes and join the segments, so a 1080p shot uses more than one core. During an export, each video layer is decoded in batches of up to 12 frames in one FFmpeg run; previews still decode one frame at a time.
 - **Clip Upscale & Interpolation**: After a generated clip finishes, the **Queue** tab can write a larger or smoother copy. **Upscale** scales 1.5× to 4× with Lanczos, **Frame rate** interpolates to 24, 30, 60 or 120 fps with FFmpeg `minterpolate`, and both can combine in one pass. This also works when ComfyUI has no upscale or RIFE nodes. The source clip stays untouched and a new file is added to the job.
-- **Local AI Studio**: The **Generate** drawer has **Image (T2I/I2I)**, **Video (T2V/I2V)**, **Queue/History** and **Backend Settings** tabs. Primary backend is a local ComfyUI server (HTTP + optional WebSocket progress/previews, editable workflow JSONs). Optional local `diffusers` and generic OpenAI-compatible/custom HTTP image endpoints are also supported. Generated media lands in the project-local `generated/` folder and can be inserted or used to replace a layer, with full generation metadata (engine, model, prompt, negative prompt, seed, steps, CFG). Seed, CFG, steps, negative prompt, workflow JSON and acceleration options are under **Advanced**. Finished and failed jobs are saved to the per-user generation history, and **Reuse settings** loads a past job's prompt, model, seed, size, frame count and FPS into the panel without starting a new job. A finished video result can be **upscaled** or **frame-interpolated** from the **ENHANCE RESULT** area of the **Queue** tab. ComfyUI users can pick an installed **LoRA** and its strength under **Advanced**; the backend inserts the loader node between the checkpoint and the sampler.
+- **Live Playback with Sound**: Playback follows the wall clock, so a slow render drops frames instead of slowing the shot. The project audio track plays in sync when an audio device and QtMultimedia are available; otherwise playback stays silent and the status bar says why.
+- **Motion Track**: A key track under the timeline shows the active layer's current property. Click a key to select it, drag it to retime between its neighbours, or double-click empty space to add a key. A drag is one undo step.
+- **Group Transforms**: A group's scale, position, rotation, depth and opacity now reach every child. Animated group keys move the whole folder.
+- **Camera Moves**: **Keys…** beside **Drift** stores camera keys that replace the fixed drift value during the shot.
+- **Per-Layer Clip Audio**: A video layer can carry its own sound with volume, mute and fade. MP4 and WebM exports mix it with the project track. A looping clip's sound plays for its first pass.
+- **Text Styling**: Text layers choose a serif, sans or mono face, size, left/centre/right alignment, colour and outline, with up to four lines.
+- **Start Window & Recovery**: **File → Start window…** (`Ctrl+Shift+O`) lists recent projects with thumbnails. At launch, a newer autosave offers **Restore**, **Discard** or **Keep both**.
+- **Mask Refinement**: Feather and invert control a still layer's alpha, and **Edit points…** reopens the stored cutout polygon to rebuild the masked image.
+- **Local AI Studio**: The **Generate** drawer has **Image (T2I/I2I)**, **Video (T2V/I2V)**, **Queue/History** and **Backend Settings** tabs. Primary backend is a local ComfyUI server (HTTP + optional WebSocket progress/previews, editable workflow JSONs). Optional local `diffusers` and generic OpenAI-compatible/custom HTTP image endpoints are also supported. Generated media lands in the project-local `generated/` folder and can be inserted or used to replace a layer, with full generation metadata (engine, model, prompt, negative prompt, seed, steps, CFG). Seed, CFG, steps, negative prompt, workflow JSON and acceleration options are under **Advanced**. Finished and failed jobs are saved to the per-user generation history, and **Reuse settings** loads a past job's prompt, model, seed, size, frame count and FPS into the panel without starting a new job. A finished video result can be **upscaled** or **frame-interpolated** from the **ENHANCE RESULT** area of the **Queue** tab. **Variations** queues up to four takes with walking seeds, **Lock seed** keeps the last finished seed, and a **COMPARE** strip shows the still results of the selected job. ComfyUI users can pick an installed **LoRA** and its strength under **Advanced**; the backend inserts the loader node between the checkpoint and the sampler.
 - **Image-to-Video Source Prep**: An I2V job can use the rendered canvas, the selected layer or an imported image. The source is converted to RGB, resized to the target aspect with **Crop to fill** or **Letterbox**, and rounded so both sides divide by 16. This stops latent-size errors and out-of-memory failures in video nodes. The **Generate** drawer shows a preview of the imported source and a **Clear** button.
 - **Federated Asset Hub**: Search Wikimedia Commons, Openverse, NASA, Library of Congress, The Met, Internet Archive, Smithsonian Open Access, Unsplash, Pexels, Pixabay and local folders at the same time. Results show license, author and size with cached thumbnails; insert them as layers, replace a layer, send them to Img2Img/I2V, or copy attribution. Unreachable sources back off for 60 seconds so one slow service cannot stall a search. Local folders are indexed in a background thread and the first search returns a partial page within a short budget instead of waiting on a huge folder. A **RECENT IMPORTS** shelf keeps the last 60 imported assets across restarts, and **File → Export credits…** writes a Markdown or CSV credit sheet from the stored source, author and license.
 - **GitHub & Direct URL Import**: Type `owner/repo`, `owner/repo@branch#subfolder` or a full GitHub URL to list every PNG, JPEG and WebP in that tree, then insert results like any search hit. A direct `http(s)` image URL downloads one file into `assets/imported/`; only image content types are accepted, and the file is capped at 40 MB. An optional GitHub token raises the API rate limit.
@@ -145,13 +153,14 @@ rm -rf ~/.local/share/frame-atelier \
 2. **Reorder a layer**: Select **Stormglass Title** in **SHOT LAYERS · FRONT TO BACK** and click **Front** once to place it ahead of **Steel Truss**. Press `Ctrl+Z` / `Ctrl+Shift+Z` to undo/redo; the shared stack covers reordering, transforms, visibility and property edits.
 3. **Navigate the viewport**: Scroll to zoom, hold `Space` and drag to pan, click **Fit** or **100%**, and enable **Thirds**, **Center** or **Safe** guides from the **View** menu. Drag a layer to move it, use the corner handles to scale and the top handle to rotate; hold `Shift` to constrain.
 4. **Pick an aspect preset**: Switch between **Landscape 16:9**, **Portrait 9:16**, **Square 1:1** and **Portrait 4:5** in the stage bar. The viewport and exports follow the preset.
-5. **Import and mask**: Click **Import** to add a still or clip, or drop files onto the canvas. Select an image layer, click **Mask Polygon**, click at least 3 vertices around the region to keep, and confirm **OK**. A new `<name> cutout` layer is inserted above the original without changing the source file. For a music bed, use **File → Import audio…** (`Ctrl+Shift+I`).
-6. **Composite**: In **LAYER INSPECTOR**, set **Blend**, **Opacity**, **Blur**, **Exposure**, **Drop shadow**, **Glow** and **Tint**. Use **Group**, **Lock** and **Solo** in the layer panel to organise and isolate work. To animate a transform, move the playhead and click **◆** beside **X offset**, **Y offset**, **Scale**, **Rotation**, **Opacity** or **Depth**.
-7. **Generate locally (optional)**: Open the **Gen** rail (`Ctrl+G`) and choose **Image** or **Video**. Set the prompt and **Match Canvas**, open **Advanced** for the negative prompt, model, seed, steps, CFG and resolution, then **Generate**. For **Canvas to Video (I2V)** pick the source, the **Fit** mode and the aspect in the same **Advanced** panel. ComfyUI users can pick a **LoRA** and strength there too. Watch progress in **Queue/History**, cancel a job, or use **Free VRAM** after a batch. Insert the result as a layer or replace the selected layer.
+5. **Import and mask**: Click **Import** to add a still or clip, or drop files onto the canvas. Select an image layer, click **Mask Polygon**, click at least 3 vertices around the region to keep, and confirm **OK**. A new `<name> cutout` layer is inserted above the original without changing the source file. In **MASK**, set **Feather** or **Invert**, or use **Edit points…** to reopen the polygon. For a music bed, use **File → Import audio…** (`Ctrl+Shift+I`).
+6. **Composite**: In **LAYER INSPECTOR**, set **Blend**, **Opacity**, **Blur**, **Exposure**, **Drop shadow**, **Glow** and **Tint**. Use **Group**, **Lock** and **Solo** in the layer panel to organise and isolate work. To animate a transform, move the playhead and click **◆** beside **X offset**, **Y offset**, **Scale**, **Rotation**, **Opacity** or **Depth**. The key track under the timeline shows the current property; drag a key to retime it, or double-click empty space to add one. **Keys…** beside **Drift** edits camera moves.
+7. **Generate locally (optional)**: Open the **Gen** rail (`Ctrl+G`) and choose **Image** or **Video**. Set the prompt and **Match Canvas**, set **Variations** for up to four takes, and enable **Lock seed** to reuse the last finished seed. Open **Advanced** for the negative prompt, model, seed, steps, CFG and resolution, then **Generate**. The **COMPARE** strip shows the still results of the selected job. For **Canvas to Video (I2V)** pick the source, the **Fit** mode and the aspect in the same **Advanced** panel. ComfyUI users can pick a **LoRA** and strength there too. Watch progress in **Queue/History**, cancel a job, or use **Free VRAM** after a batch. Insert the result as a layer or replace the selected layer.
 8. **Search and import assets (optional)**: Open the **Assets** rail (`Ctrl+Shift+A`), type a query and press **Search**. Filter by repository or shape; Wikimedia, Openverse, NASA, Library of Congress, The Met, Internet Archive and local folders need no key. Use the import row for a GitHub repository or a direct image URL, then double-click any result to insert it. Send a result to Img2Img/I2V, or copy its attribution from the card menu. Add local folders and optional API keys under **Advanced** or **Settings** (`Ctrl+,`).
 9. **Direct text locally (optional)**: Open **AI Text** (`Ctrl+Shift+T`) to run LM Studio workflows. **Scene Art Director** sends the current stage aspect with the scene; **AI Keywords** fills the Asset Hub search from a scene concept.
 10. **Save, package and recover**: Save (`Ctrl+S`) to `.frame.json`. **Package** (`Ctrl+P`) bundles the document and every referenced asset as a zip. If an asset moves, select the layer and use **Relink** (`Ctrl+L`). Autosave keeps a crash-safe recovery document; **File → Recover autosave** restores it.
 11. **Export**:
+   - Long CPU MP4/WebM exports without sound use parallel segment workers automatically.
    - **Save still** (`Ctrl+Shift+S`): supersampled PNG, WebP or JPEG in the selected preset, rendered in a background worker.
    - **Export** (`Ctrl+E`): H.264 MP4, VP9 WebM or GIF in the selected preset. Set a start and end time, or pick a saved range preset. MP4 and WebM mux the imported audio; GIF is silent. The render runs with progress and cancellation.
 
@@ -233,7 +242,7 @@ usage: frame-atelier [-h] [--backend {auto,gpu,cpu}] [--render-demo MP4]
 | `--backend {auto,gpu,cpu}` | `auto` (default) tries OpenGL 3.3 EGL and falls back to Pillow CPU; `gpu` requires EGL; `cpu` forces Pillow |
 | `--render-demo MP4` | Headlessly render the bundled **Stormglass Station** demo to an MP4 file and exit |
 | `--portrait` | With `--render-demo`, render at `1080×1920` instead of `1920×1080` |
-| `--version` | Print version (`0.7.0`) and exit |
+| `--version` | Print version (`0.8.0`) and exit |
 
 Examples:
 
@@ -254,6 +263,7 @@ frame-atelier --render-demo ./Stormglass-vertical.mp4 --portrait
 | :--- | :--- |
 | `Ctrl+N` | New empty shot (`Untitled Shot`) |
 | `Ctrl+O` | Open `.frame.json` / `.json` project |
+| `Ctrl+Shift+O` | Start window with recent projects |
 | `Ctrl+S` | Save project |
 | `Ctrl+Alt+S` | Save project as |
 | `Ctrl+Shift+S` | Save a still (PNG / WebP / JPEG) |
@@ -328,6 +338,9 @@ Key schema and persistence guarantees:
 
 - **Layer kinds**: `image`, `text`, `video` and `group`. Video layers add `fps`, `loop_mode` (`loop`, `pingpong`, `once`), `trim_in` and `trim_out`.
 - **Keyframes**: A layer may add `keyframes`, a mapping from `x`, `y`, `scale`, `rotation`, `opacity` or `depth` to a list of `{"t": seconds, "v": value, "ease": "linear"}` entries. Eases are `linear`, `ease_in`, `ease_out` and `ease_in_out`; each key's ease controls the move to the next key. Values hold before the first key and after the last. Times must increase, times stay within `0–600` seconds, and a track may hold up to `256` keys. A document without `keyframes` renders exactly as before.
+- **Camera keys**: An optional project key `camera_keys` holds the same `{"t", "v", "ease"}` entries for the camera. Keys replace the fixed `camera` value while they exist; an empty or absent list keeps the current drift.
+- **Scene controls**: A layer may add `text_font` (`serif`, `sans`, `mono`), `text_size` (`0.1–8`), `text_align` (`left`, `center`, `right`), `text_color` (`#rrggbb`), `text_outline` (`0–24`), `audio_volume` (`0–2`), `audio_muted`, `audio_fade` (`0–10` s), `mask_feather` (`0–64` px), `mask_invert`, and for an edited cutout `mask_polygon` (normalised points) with `mask_source`. Absent fields keep the previous look.
+- **Group transforms**: A layer's `parent` group contributes its scale, offset, rotation, depth and opacity to the child, and animated group keys apply at the current time.
 - **Audio**: An optional project key `audio` holds `path`, `offset` (seconds, may be negative), `volume` (`0–2`) and `muted`. **Package Project** copies the track into `assets/`. A missing file is reported but does not block opening or a silent export.
 - **Groups and AI metadata**: `parent` points at a group layer; `generation_metadata` records `engine`, `model`, `prompt`, `negative_prompt`, `seed`, `steps`, `cfg`, dimensions, frames and duration for generated media.
 - **Additive migration**: Unknown keys are preserved on round-trip; missing optional fields get defaults when the app migrates a document. `load_project()` without `migrate=True` returns a legacy document exactly as written.
@@ -345,7 +358,7 @@ Key schema and persistence guarantees:
 - **Per-layer cache**: Source images, video frames, text textures and transformed sprites are cached. Moving or editing one layer does not re-transform unchanged layers. Sprite cache keys include the sampled time, so a keyed layer is prepared again at each distinct moment. A project with any keyframes uses the CPU compositor, because opacity and rotation can animate.
 - **Exports**: MP4 (`libx264`, `yuv420p`, `bt709`, `+faststart`), WebM (`libvpx-vp9`) and GIF. An audio track is muxed as AAC in MP4 and Opus in WebM, trimmed to the export range; GIF is silent. Stills are rendered at 2× and downsampled with Lanczos. Video layers are decoded in batches while an export runs: one FFmpeg process fills up to 12 frames or 32 MB, and the decoded frames stay in the bounded per-layer video cache. Scrub previews keep the single-frame path.
 - **AI Studio scope**: Generation, Asset Hub and AI Text are optional and local-first. ComfyUI is the primary generation backend; `diffusers`, custom HTTP endpoints and LM Studio are optional. No cloud account is required, no machine-learning package is imported at startup, and local library indexing runs off the UI thread.
-- **Not included**: multi-track audio editing, cloud generation, Deep OpenEXR, and collaboration features.
+- **Not included**: a multi-track audio mixer, cloud generation, Deep OpenEXR, and collaboration features. Clip sound plays one pass, so a looping clip's audio does not repeat.
 
 ---
 
@@ -361,7 +374,7 @@ frame-atelier/
 │   └── rain.png               # Layer 5: Rain on Glass (1600x900 RGBA)
 ├── docs/images/               # README screenshots and plate breakdown
 ├── fa/
-│   ├── __init__.py            # Package version (0.7.0)
+│   ├── __init__.py            # Package version (0.8.0)
 │   ├── anim.py               # Keyframe tracks, easing and per-time layer copies
 │   ├── audio.py              # Audio probe, waveform peaks and export filtering
 │   ├── credits.py            # Markdown and CSV credit sheets for imported assets
@@ -370,7 +383,9 @@ frame-atelier/
 │   ├── contracts.py           # Shared schema, job and history contracts
 │   ├── demo.py                # Stormglass Station demo project builder
 │   ├── model.py               # Schema validation, migration, atomic save/package
+│   ├── playback.py            # Wall-clock playback clock and optional audio player
 │   ├── render.py              # OpenGL/CPU compositor, cache, still and video export
+│   ├── export_parallel.py     # Segment workers and concat for fast CPU exports
 │   ├── gen/                   # Local-first generation backends and job queue
 │   │   ├── base.py            # Backend contract and dependency-free helpers
 │   │   ├── comfyui.py         # ComfyUI HTTP + optional WebSocket adapter
@@ -391,10 +406,14 @@ frame-atelier/
 │   │   ├── direct_url.py      # Direct image URL import with size and type checks
 │   │   └── recent.py          # Recent-import shelf store
 │   ├── state/                 # Shared history, session, dirty state and autosave
+│   │   ├── projects.py        # Recent-project list and thumbnails
 │   │   └── versions.py        # Named project snapshots
 │   └── ui/                    # Canvas, rail/drawer shell, inspector, panels, settings
+│       ├── camera_dialog.py   # Camera-move key editor
 │       ├── export_dialog.py   # Range, format and saved export presets
-│       └── versions_dialog.py # Named snapshot list, save, restore and delete
+│       ├── keytrack.py        # Draggable motion key track for the timeline
+│       ├── versions_dialog.py # Named snapshot list, save, restore and delete
+│       └── welcome_dialog.py  # Recent-project start window and recovery prompt
 ├── tests/
 │   ├── gui_smoke.py           # Offscreen shelf, drawer, inspector and export checks
 │   ├── test_gen_engine.py     # Mocked queue, ComfyUI payload, cancellation, VRAM
@@ -409,6 +428,11 @@ frame-atelier/
 │   ├── test_enhance.py        # Clip upscale, interpolation, validation and naming
 │   ├── test_gen_ui.py         # Queue tab enhance controls with a stub queue and real clip
 │   ├── test_video_batch.py    # Batched video-layer decode and cache bounds
+│   ├── test_export_parallel.py # Segment workers, concat, cancel and atomic output
+│   ├── test_playback.py       # Wall-clock clock, frame drop and silent audio fallback
+│   ├── test_projects.py       # Recent list, thumbnails, start window and recovery
+│   ├── test_keytrack.py       # Key hit testing, drag clamping and signals
+│   ├── test_scene_controls.py # Group transforms, camera keys, text and mask fields
 │   ├── test_model.py          # Schema, migration, packaging, history, autosave
 │   ├── test_render.py         # Cache, blend modes, effects, presets, FFmpeg
 │   └── test_repos.py          # Asset Hub providers, importers, timeouts, dedupe

@@ -17,8 +17,8 @@ import time
 
 from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont, ImageMath, ImageOps
 
-from fa.anim import animated, has_animation
-from fa.audio import mux_plan
+from fa.anim import animated, evaluate_track, has_animation, normalize_track
+from fa.audio import mix_plan
 from fa.contracts import (
     BLEND_MODES,
     VIDEO_DEFAULTS,
@@ -125,32 +125,74 @@ def _json_seconds(value):
     return max(0.0, seconds) if math.isfinite(seconds) else None
 
 
-def _text(content):
-    point = 75
-    candidates = (
-        "/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf",
-        "/usr/share/fonts/TTF/DejaVuSerif.ttf",
-        "/usr/share/fonts/dejavu-serif-fonts/DejaVuSerif.ttf",
-        "DejaVuSerif.ttf",
-    )
-    for p in candidates:
+_FONT_FILES = {
+    "serif": ("/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf",
+              "/usr/share/fonts/TTF/DejaVuSerif.ttf",
+              "/usr/share/fonts/dejavu-serif-fonts/DejaVuSerif.ttf",
+              "DejaVuSerif.ttf"),
+    "sans": ("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+             "/usr/share/fonts/TTF/DejaVuSans.ttf",
+             "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf",
+             "DejaVuSans.ttf"),
+    "mono": ("/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+             "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
+             "/usr/share/fonts/dejavu-sans-mono-fonts/DejaVuSansMono.ttf",
+             "DejaVuSansMono.ttf"),
+}
+DEFAULT_TEXT_STYLE = ("serif", 1.0, "center", "#f8daa5", 2.0)
+
+
+def _text_colour(value, default=(248, 218, 165, 255)):
+    text = str(value or "")
+    if len(text) == 7 and text.startswith("#"):
         try:
-            face = ImageFont.truetype(p, point)
-            break
+            return (int(text[1:3], 16), int(text[3:5], 16), int(text[5:7], 16), 255)
+        except ValueError:
+            pass
+    return default
+
+
+def _font_face(family, size):
+    point = max(8, int(round(75 * _number(size, 1, .1, 8))))
+    for path in _FONT_FILES.get(family, _FONT_FILES["serif"]):
+        try:
+            return ImageFont.truetype(path, point)
         except OSError:
             continue
-    else:
-        face = ImageFont.load_default(size=point)
-    content = content.replace("\r", "").replace("\n", " ")[:180]
-    font_bbox = face.getbbox(content or " ", stroke_width=1)
-    w = min(8192, max(32, font_bbox[2] - font_bbox[0]) + 28)
-    h = max(40, font_bbox[3] - font_bbox[1] + 28)
+    return ImageFont.load_default(size=point)
+
+
+def _text(content, style=DEFAULT_TEXT_STYLE):
+    """Draw up to four lines with the layer's font, size, align and outline."""
+    family, size, align, colour, outline = style
+    face = _font_face(family, size)
+    stroke = max(0, int(round(_number(outline, 0, 0, 24))))
+    pad = 14 + stroke
+    content = content.replace("\r", "")
+    lines = [line[:60] for line in content.split("\n")[:4]] or [""]
+    boxes = [face.getbbox(line or " ", stroke_width=stroke) for line in lines]
+    widths = [box[2] - box[0] for box in boxes]
+    heights = [box[3] - box[1] for box in boxes]
+    gap = 6
+    w = min(8192, max(32, max(widths) + pad * 2))
+    h = max(40, sum(heights) + gap * (len(lines) - 1) + pad * 2)
     layer = Image.new("RGBA", (w, h))
     d = ImageDraw.Draw(layer)
-    pos = (14 - font_bbox[0], 13 - font_bbox[1])
-    d.text((pos[0] + 2, pos[1] + 2), content, font=face,
-           fill=(21, 15, 12, 210), stroke_width=1)
-    d.text(pos, content, font=face, fill=(248, 218, 165, 255))
+    fill = _text_colour(colour)
+    y = pad
+    for line, text_width, text_height in zip(lines, widths, heights):
+        if align == "left":
+            x = pad
+        elif align == "right":
+            x = w - pad - text_width
+        else:
+            x = (w - text_width) // 2
+        text = line or " "
+        d.text((x + 2, y + 2), text, font=face, fill=(21, 15, 12, 210),
+               stroke_width=stroke, stroke_fill=(10, 8, 6, 220))
+        d.text((x, y), text, font=face, fill=fill,
+               stroke_width=stroke, stroke_fill=(12, 10, 8, 255))
+        y += text_height + gap
     return layer
 
 
@@ -511,10 +553,15 @@ class Renderer:
         kind = layer.get("kind")
         if kind == "text":
             text = str(layer.get("text", ""))[:180]
-            key = ("text", text)
+            style = (str(layer.get("text_font") or "serif"),
+                     round(_number(layer.get("text_size"), 1, .1, 8), 3),
+                     str(layer.get("text_align") or "center"),
+                     str(layer.get("text_color") or "#f8daa5"),
+                     round(_number(layer.get("text_outline"), 0, 0, 24), 2))
+            key = ("text", text, style)
             cached = self._images.get(key)
             if cached is None:
-                cached = _text(text)
+                cached = _text(text, style)
                 self._images.put(key, cached, cached.width * cached.height * 4)
             return key, cached
         if kind == "video":
@@ -530,7 +577,9 @@ class Renderer:
                 except OSError:
                     # A missing mask is recoverable: render the unmasked plate.
                     mask = None
-            key = ("image", source, mask)
+            feather = round(_number(layer.get("mask_feather"), 0, 0, 64), 2)
+            invert = bool(layer.get("mask_invert"))
+            key = ("image", source, mask, feather, invert)
             if (cached := self._images.get(key)) is not None:
                 return key, cached
             with Image.open(source[0]) as raw:
@@ -552,6 +601,13 @@ class Renderer:
                     if alpha.size != converted.size:
                         alpha = alpha.resize(converted.size, Image.Resampling.LANCZOS)
                     converted.putalpha(ImageChops.multiply(converted.getchannel("A"), alpha))
+            if feather or invert:
+                alpha = converted.getchannel("A")
+                if invert:
+                    alpha = ImageOps.invert(alpha)
+                if feather:
+                    alpha = alpha.filter(ImageFilter.GaussianBlur(radius=feather))
+                converted.putalpha(alpha)
             self._images.put(key, converted, converted.width * converted.height * 4)
             return key, converted
         except (OSError, TypeError, ValueError, Image.DecompressionBombError):
@@ -579,18 +635,60 @@ class Renderer:
 
     # -- geometry -------------------------------------------------------
 
+    @staticmethod
+    def _compose(layer, by_id, seconds):
+        """Apply every group transform above a layer, root group first."""
+        chain = []
+        seen = {layer.get("id")}
+        parent_id = layer.get("parent")
+        while parent_id and parent_id not in seen:
+            seen.add(parent_id)
+            parent = by_id.get(parent_id)
+            if parent is None:
+                break
+            chain.append(animated(parent, seconds))
+            parent_id = parent.get("parent")
+        if not chain:
+            return layer
+        x = _number(layer.get("x"), 0, -4, 4)
+        y = _number(layer.get("y"), 0, -4, 4)
+        scale = _number(layer.get("scale", 1), 1, .02, 10)
+        rotation = _number(layer.get("rotation"), 0, -180, 180)
+        depth = _number(layer.get("depth"), 0, -2, 2)
+        opacity = _number(layer.get("opacity", 1), 1, 0, 1)
+        for parent in reversed(chain):
+            parent_scale = _number(parent.get("scale", 1), 1, .02, 10)
+            x = _number(parent.get("x"), 0, -4, 4) + x * parent_scale
+            y = _number(parent.get("y"), 0, -4, 4) + y * parent_scale
+            scale *= parent_scale
+            rotation += _number(parent.get("rotation"), 0, -180, 180)
+            depth += _number(parent.get("depth"), 0, -2, 2)
+            opacity *= _number(parent.get("opacity", 1), 1, 0, 1)
+        out = dict(layer)
+        out.update(x=max(-4.0, min(4.0, x)), y=max(-4.0, min(4.0, y)),
+                   scale=max(.02, min(10.0, scale)),
+                   rotation=max(-180.0, min(180.0, rotation)),
+                   depth=max(-2.0, min(2.0, depth)),
+                   opacity=max(0.0, min(1.0, opacity)))
+        return out
+
     def _plans(self, project, seconds, w, h):
         length = _number(project.get("duration", 10), 10, .01, 600)
         frame_rate = _number(project.get("fps", 30), 30, 1, 120)
         phase = _number(seconds, 0, 0, length) / length * math.tau
         camera = _number(project.get("camera", 1), 1, -5, 5)
+        camera_keys = normalize_track(project.get("camera_keys"))
+        if camera_keys:
+            camera = max(-5.0, min(5.0, evaluate_track(camera_keys, seconds, camera)))
+        by_id = {layer["id"]: layer for layer in project.get("layers", ())
+                 if isinstance(layer, dict) and layer.get("id")}
         shot_w = w
         for layer in project.get("layers", ()):
             if layer.get("kind") == "group":
                 continue
             if not effective_visibility(project, layer):
                 continue
-            layer = animated(layer, seconds)
+            layer = self._compose(animated(layer, seconds), by_id, seconds)
             opacity = _number(layer.get("opacity", 1), 1, 0, 1)
             if opacity <= 0 or (source := self._source(layer, seconds, frame_rate)) is None:
                 continue
@@ -732,9 +830,9 @@ class Renderer:
         return export_still(project, path, width, height, time_seconds, **kwargs)
 
     def export_video(self, project, path, width, height, progress=None, cancel=None,
-                     *, start=0.0, end=None):
+                     *, start=0.0, end=None, workers=0):
         return export_video(project, path, width, height, progress, cancel, self.backend,
-                            start=start, end=end)
+                            start=start, end=end, workers=workers)
 
 
 # ---------------------------------------------------------------------------
@@ -852,6 +950,29 @@ def _encoder_args(suffix, quality):
     raise ValueError("Video export supports .mp4, .webm and .gif.")
 
 
+def _resolve_workers(project, suffix, workers, frames, w, h, backend, start, end, fps):
+    """Choose the parallel export worker count, or 1 for the single pass."""
+    try:
+        count = int(workers)
+    except (TypeError, ValueError):
+        count = 0
+    if count < 0 or count == 1 or suffix == ".gif":
+        return 1
+    if count == 0:
+        # Long CPU renders gain from extra processes; short or GPU renders do
+        # not, and any audible track forces the single-pass mux.
+        if backend == "gpu" or w * h < 640 * 360 or frames < 48:
+            return 1
+        if mix_plan(project, suffix, start, end, frames / fps) is not None:
+            return 1
+        count = min(4, max(1, (os.cpu_count() or 2) - 1))
+    if count <= 1:
+        return 1
+    if mix_plan(project, suffix, start, end, frames / fps) is not None:
+        raise RuntimeError("Parallel export does not mix audio; use one worker.")
+    return min(16, count)
+
+
 def export_range(project, start=0.0, end=None) -> tuple[float, float]:
     """Resolve and validate an export range against the project duration."""
     try:
@@ -879,7 +1000,7 @@ def export_range(project, start=0.0, end=None) -> tuple[float, float]:
 
 
 def _export_video(project, path, width, height, suffix, progress=None, cancel=None,
-                  backend="auto", crf=19, *, start=0.0, end=None):
+                  backend="auto", crf=19, *, start=0.0, end=None, workers=0):
     out = Path(path).expanduser().absolute()
     if out.suffix.lower() != suffix:
         raise ValueError(f"Export requires a {suffix} destination.")
@@ -896,18 +1017,26 @@ def _export_video(project, path, width, height, suffix, progress=None, cancel=No
         raise RuntimeError(f"FFmpeg is not installed. Install it to export {suffix.upper()[1:]}.")
     if _cancelled(cancel):
         raise ExportCancelled("Export canceled.")
+    resolved = _resolve_workers(project, suffix, workers, frames, w, h, backend,
+                               render_start, render_end, fps)
+    if resolved > 1:
+        from fa.export_parallel import export_parallel
+
+        return export_parallel(project, out, w, h, start=render_start, end=render_end,
+                               workers=resolved, backend="cpu", crf=crf,
+                               progress=progress, cancel=cancel)
     out.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix=".frame-atelier-", suffix=suffix, dir=out.parent)
     os.close(fd)
     cmd = [ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
            "-f", "rawvideo", "-pix_fmt", "rgb24", "-video_size", f"{w}x{h}",
            "-framerate", str(fps), "-i", "pipe:0"]
-    audio = mux_plan(project.get("audio"), suffix, render_start, render_end,
-                     frames / fps)
+    audio = mix_plan(project, suffix, render_start, render_end, frames / fps)
     if audio is not None:
-        cmd += audio["input_args"]
-        cmd += ["-map", "0:v", "-filter_complex",
-                f"[1:a]{audio['filter']}[a]", "-map", "[a]"]
+        for args in audio["inputs"]:
+            cmd += args
+        cmd += ["-map", "0:v", "-filter_complex", audio["filter_complex"],
+                "-map", "[aout]"]
         cmd += audio["codec_args"]
         cmd += ["-shortest"]
     elif suffix != ".gif":
@@ -973,37 +1102,37 @@ def _export_video(project, path, width, height, suffix, progress=None, cancel=No
 
 
 def export_mp4(project, path, width, height, progress=None, cancel=None, backend="auto",
-               *, start=0.0, end=None):
+               *, start=0.0, end=None, workers=0):
     """Render and atomically replace an MP4 at path using installed FFmpeg."""
     return _export_video(project, path, width, height, ".mp4", progress, cancel, backend,
-                         start=start, end=end)
+                         start=start, end=end, workers=workers)
 
 
 def export_webm(project, path, width, height, progress=None, cancel=None, backend="auto",
-                *, start=0.0, end=None):
+                *, start=0.0, end=None, workers=0):
     return _export_video(project, path, width, height, ".webm", progress, cancel, backend,
-                         crf=32, start=start, end=end)
+                         crf=32, start=start, end=end, workers=workers)
 
 
 def export_gif(project, path, width, height, progress=None, cancel=None, backend="auto",
-               *, start=0.0, end=None):
+               *, start=0.0, end=None, workers=0):
     return _export_video(project, path, width, height, ".gif", progress, cancel, backend,
-                         crf=19, start=start, end=end)
+                         crf=19, start=start, end=end, workers=workers)
 
 
 def export_video(project, path, width, height, progress=None, cancel=None, backend="auto",
-                 *, start=0.0, end=None):
+                 *, start=0.0, end=None, workers=0):
     """Dispatch MP4/WebM/GIF export by destination suffix."""
     suffix = Path(path).suffix.lower()
     if suffix == ".mp4":
         return export_mp4(project, path, width, height, progress, cancel, backend,
-                          start=start, end=end)
+                          start=start, end=end, workers=workers)
     if suffix == ".webm":
         return export_webm(project, path, width, height, progress, cancel, backend,
-                           start=start, end=end)
+                           start=start, end=end, workers=workers)
     if suffix == ".gif":
         return export_gif(project, path, width, height, progress, cancel, backend,
-                          start=start, end=end)
+                          start=start, end=end, workers=workers)
     raise ValueError("Video export supports .mp4, .webm and .gif.")
 
 

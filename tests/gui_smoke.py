@@ -211,6 +211,9 @@ with tempfile.TemporaryDirectory() as d:
     ui.inspector.set_time(0.0)
     ui.inspector._add_key("x")
     assert len(ui.active()["keyframes"]["x"])==1
+    # The timeline key track mirrors the active property track.
+    assert not ui.keytrack.isHidden() and ui.keytrack.prop=="x"
+    assert len(ui.keytrack.keys())>=0 and ui.camera_keys_button.isEnabled()
     ui.inspector.motion_time.setValue(0.5)
     ui.inspector.motion_value.setValue(0.4)
     ui.inspector._apply_motion_key()
@@ -223,6 +226,11 @@ with tempfile.TemporaryDirectory() as d:
     assert len(ui.active()["keyframes"]["x"])==1
     ui.undo()
     assert not ui.active().get("keyframes")
+    assert not ui.keytrack.isVisible() or not ui.keytrack.keys()
+    # Playback runs on the wall clock and stops cleanly.
+    ui.scrub.setValue(0)
+    ui.toggle_play(); app.processEvents(); assert ui.timer.isActive()
+    ui.pause(); assert not ui.timer.isActive()
     ui.gen_panel.refresh_jobs(); app.processEvents()
     ui.project["duration"]=.25
     output=Path(d)/"from-ui.mp4"
