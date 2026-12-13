@@ -1,6 +1,6 @@
-# Frame Atelier (v0.3.0)
+# Frame Atelier (v0.4.0)
 
-A native Linux offline 2.5D shot editor, still compositor and video exporter built with PySide6, OpenGL 3.3 EGL (`moderngl`), Pillow, and FFmpeg. An optional local AI Studio adds text-to-image, image-to-image, text-to-video and image-to-video generation through ComfyUI, a local `diffusers` pipeline or a custom HTTP endpoint. A federated Asset Hub searches Wikimedia, Openverse, NASA, third-party stock APIs and local folders, and an optional LM Studio drawer writes prompts, titles, scene direction and repo queries locally.
+A native Linux offline 2.5D shot editor, still compositor and video exporter built with PySide6, OpenGL 3.3 EGL (`moderngl`), Pillow, and FFmpeg. An optional local AI Studio adds text-to-image, image-to-image, text-to-video and image-to-video generation through ComfyUI, a local `diffusers` pipeline or a custom HTTP endpoint. A federated Asset Hub searches Wikimedia, Openverse, NASA, Library of Congress, The Met, Internet Archive, Smithsonian Open Access, third-party stock APIs and local folders, and imports image sets from a GitHub repository or a direct URL. An optional LM Studio drawer writes prompts, titles, scene direction and repo queries locally.
 
 Frame Atelier opens directly onto **Stormglass Station**—a 10-second, 30 fps looping multi-plane scene made of original procedural plates—with no cloud account, no external model download, and no background daemon required.
 
@@ -24,7 +24,9 @@ Frame Atelier opens directly onto **Stormglass Station**—a 10-second, 30 fps l
 - **High-DPI Still Export**: Supersampled 2× renders saved as PNG, WebP or JPEG in a background worker with cancellation.
 - **Video Export**: FFmpeg-backed **H.264 MP4**, **VP9 WebM** and **GIF**, rendered on a worker thread with progress and safe cancellation.
 - **Local AI Studio**: The **Generate** drawer has **Image (T2I/I2I)**, **Video (T2V/I2V)**, **Queue/History** and **Backend Settings** tabs. Primary backend is a local ComfyUI server (HTTP + optional WebSocket progress/previews, editable workflow JSONs). Optional local `diffusers` and generic OpenAI-compatible/custom HTTP image endpoints are also supported. Generated media lands in the project-local `generated/` folder and can be inserted or used to replace a layer, with full generation metadata (engine, model, prompt, negative prompt, seed, steps, CFG). Seed, CFG, steps, negative prompt, workflow JSON and acceleration options are under **Advanced**.
-- **Federated Asset Hub**: Search Wikimedia Commons, Openverse, NASA, Unsplash, Pexels, Pixabay and local folders at the same time. Results show license, author and size with cached thumbnails; insert them as layers, replace a layer, send them to Img2Img/I2V, or copy attribution. Local folders are indexed in a background thread and the first search returns a partial page within a short budget instead of waiting on a huge folder.
+- **Image-to-Video Source Prep**: An I2V job can use the rendered canvas, the selected layer or an imported image. The source is converted to RGB, resized to the target aspect with **Crop to fill** or **Letterbox**, and rounded so both sides divide by 16. This stops latent-size errors and out-of-memory failures in video nodes. The **Generate** drawer shows a preview of the imported source and a **Clear** button.
+- **Federated Asset Hub**: Search Wikimedia Commons, Openverse, NASA, Library of Congress, The Met, Internet Archive, Smithsonian Open Access, Unsplash, Pexels, Pixabay and local folders at the same time. Results show license, author and size with cached thumbnails; insert them as layers, replace a layer, send them to Img2Img/I2V, or copy attribution. Unreachable sources back off for 60 seconds so one slow service cannot stall a search. Local folders are indexed in a background thread and the first search returns a partial page within a short budget instead of waiting on a huge folder.
+- **GitHub & Direct URL Import**: Type `owner/repo`, `owner/repo@branch#subfolder` or a full GitHub URL to list every PNG, JPEG and WebP in that tree, then insert results like any search hit. A direct `http(s)` image URL downloads one file into `assets/imported/`; only image content types are accepted, and the file is capped at 40 MB. An optional GitHub token raises the API rate limit.
 - **AI Text · LM Studio**: Optional local LM Studio workflows for prompt enhancement, title/copy, repo queries and **Scene Art Director**. Scene direction receives the current stage aspect, and the handoff can unload LM Studio before T2I/T2V to release VRAM.
 - **Portable Projects**: `schema_version` migration for legacy `.frame.json` files, atomic saves, crash-safe autosave and recovery, one-click asset relinking, and **Package Project** to bundle the document plus referenced assets as a portable folder or zip.
 - **Shared Undo/Redo**: Transforms, reordering, visibility, property edits, AI layer insertions and deletions all go through one command stack (`Ctrl+Z` / `Ctrl+Shift+Z`).
@@ -140,13 +142,63 @@ rm -rf ~/.local/share/frame-atelier \
 4. **Pick an aspect preset**: Switch between **Landscape 16:9**, **Portrait 9:16**, **Square 1:1** and **Portrait 4:5** in the stage bar. The viewport and exports follow the preset.
 5. **Import and mask**: Click **Import** to add a still or clip, or drop files onto the canvas. Select an image layer, click **Mask Polygon**, click at least 3 vertices around the region to keep, and confirm **OK**. A new `<name> cutout` layer is inserted above the original without changing the source file.
 6. **Composite**: In **LAYER INSPECTOR**, set **Blend**, **Opacity**, **Blur**, **Exposure**, **Drop shadow**, **Glow** and **Tint**. Use **Group**, **Lock** and **Solo** in the layer panel to organise and isolate work.
-7. **Generate locally (optional)**: Open the **Gen** rail (`Ctrl+G`) and choose **Image** or **Video**. Set the prompt and **Match Canvas**, open **Advanced** for the negative prompt, model, seed, steps, CFG and resolution, then **Generate**. Watch progress in **Queue/History**, cancel a job, or use **Free VRAM** after a batch. Insert the result as a layer or replace the selected layer.
-8. **Search assets (optional)**: Open the **Assets** rail (`Ctrl+Shift+A`), type a query and press **Search**. Filter by repository or shape; Wikimedia, Openverse, NASA and local folders need no key. Sort results with **Load More**, double-click to insert, or send a result to Img2Img/I2V. Add local folders and optional stock API keys under **Advanced** or **Settings** (`Ctrl+,`).
+7. **Generate locally (optional)**: Open the **Gen** rail (`Ctrl+G`) and choose **Image** or **Video**. Set the prompt and **Match Canvas**, open **Advanced** for the negative prompt, model, seed, steps, CFG and resolution, then **Generate**. For **Canvas to Video (I2V)** pick the source, the **Fit** mode and the aspect in the same **Advanced** panel. Watch progress in **Queue/History**, cancel a job, or use **Free VRAM** after a batch. Insert the result as a layer or replace the selected layer.
+8. **Search and import assets (optional)**: Open the **Assets** rail (`Ctrl+Shift+A`), type a query and press **Search**. Filter by repository or shape; Wikimedia, Openverse, NASA, Library of Congress, The Met, Internet Archive and local folders need no key. Use the import row for a GitHub repository or a direct image URL, then double-click any result to insert it. Send a result to Img2Img/I2V, or copy its attribution from the card menu. Add local folders and optional API keys under **Advanced** or **Settings** (`Ctrl+,`).
 9. **Direct text locally (optional)**: Open **AI Text** (`Ctrl+Shift+T`) to run LM Studio workflows. **Scene Art Director** sends the current stage aspect with the scene; **AI Keywords** fills the Asset Hub search from a scene concept.
 10. **Save, package and recover**: Save (`Ctrl+S`) to `.frame.json`. **Package** (`Ctrl+P`) bundles the document and every referenced asset as a zip. If an asset moves, select the layer and use **Relink** (`Ctrl+L`). Autosave keeps a crash-safe recovery document; **File → Recover autosave** restores it.
 11. **Export**:
    - **Save still** (`Ctrl+Shift+S`): supersampled PNG, WebP or JPEG in the selected preset, rendered in a background worker.
    - **Export** (`Ctrl+E`): H.264 MP4, VP9 WebM or GIF in the selected preset, with progress and cancellation.
+
+---
+
+## Archive Sources & Importers
+
+### Search Repositories
+
+The Asset Hub queries every enabled repository in parallel and merges the results. Each provider has its own timeout and circuit breaker; two failures pause a source for 60 seconds.
+
+| Repository | API key | Content |
+| :--- | :--- | :--- |
+| Wikimedia Commons | none | Free-licensed photographs, art and diagrams |
+| Openverse | none | CC-licensed images from many collections |
+| NASA | none | Public-domain space and Earth imagery |
+| Library of Congress | none | Public-domain photos from the LoC collections |
+| The Met | none | Public-domain objects from the Met collection |
+| Internet Archive | none | Images from Archive.org items |
+| Smithsonian Open Access | `smithsonian_key` | Museum images and objects (free key) |
+| Unsplash, Pexels, Pixabay | stock keys | Stock photos |
+| Local Library | none | Folders you add on this machine |
+
+Set keys under **Settings** (`Ctrl+,`) or in the Asset Hub **Advanced** area. The archive and museum sources show license, author and object page; use **Copy Attribution** on the card menu to take the credit line.
+
+### GitHub Repository Import
+
+Type a repository spec in the import row and press **Import GitHub**:
+
+| Spec | Example |
+| :--- | :--- |
+| `owner/repo` | `octocat/Hello-World` |
+| `owner/repo@branch` | `owner/assets@dev` |
+| `owner/repo#subfolder` | `owner/assets#textures/rock` |
+| `owner/repo@branch#subfolder` | `owner/assets@dev#textures/rock` |
+| GitHub URL | `https://github.com/owner/assets/tree/dev/textures` |
+
+Only `.png`, `.jpg`, `.jpeg` and `.webp` files are listed. The tree comes from the GitHub API; a token in **Settings** raises the rate limit. Results load in pages of 60 and insert or send to I2V like a search hit.
+
+### Direct URL Import
+
+**Import URL** downloads one image over `http` or `https`. The importer checks the content type, accepts only image data, stops above 40 MB and writes the file with an atomic rename into `assets/imported/`. It rejects a bad scheme, a redirect to a non-image type and an oversized file with a clear message.
+
+### Image-to-Video Prep
+
+Every I2V job passes its source through one prep step before upload. The source can be the rendered canvas, the selected layer or an imported image. The step:
+
+- applies the EXIF orientation and converts the image to RGB;
+- scales it to the target size with **Crop to fill** (`cover`) or **Letterbox** (`contain`);
+- rounds both sides to a multiple of 16 between 16 and 4096 pixels.
+
+The aspect presets map to `1280×720` (16:9), `720×1280` (9:16) and `960×960` (1:1). A custom width and height are rounded the same way. With ComfyUI, the prepared PNG is uploaded through `/upload/image` and its name fills the `LoadImage` node.
 
 ---
 
@@ -164,7 +216,7 @@ usage: frame-atelier [-h] [--backend {auto,gpu,cpu}] [--render-demo MP4]
 | `--backend {auto,gpu,cpu}` | `auto` (default) tries OpenGL 3.3 EGL and falls back to Pillow CPU; `gpu` requires EGL; `cpu` forces Pillow |
 | `--render-demo MP4` | Headlessly render the bundled **Stormglass Station** demo to an MP4 file and exit |
 | `--portrait` | With `--render-demo`, render at `1080×1920` instead of `1920×1080` |
-| `--version` | Print version (`0.3.0`) and exit |
+| `--version` | Print version (`0.4.0`) and exit |
 
 Examples:
 
@@ -289,7 +341,7 @@ frame-atelier/
 │   └── rain.png               # Layer 5: Rain on Glass (1600x900 RGBA)
 ├── docs/images/               # README screenshots and plate breakdown
 ├── fa/
-│   ├── __init__.py            # Package version (0.3.0)
+│   ├── __init__.py            # Package version (0.4.0)
 │   ├── app.py                 # Studio window, three-zone shell and application wiring
 │   ├── config.py              # Per-user config for Asset Hub and LM Studio
 │   ├── contracts.py           # Shared schema, job and history contracts
@@ -301,10 +353,17 @@ frame-atelier/
 │   │   ├── comfyui.py         # ComfyUI HTTP + optional WebSocket adapter
 │   │   ├── diffusers_local.py # Optional local diffusers pipeline
 │   │   ├── http_api.py        # OpenAI-compatible / custom HTTP adapter
+│   │   ├── i2v_prep.py        # RGB, fit and 16-divisible sizing for I2V sources
 │   │   ├── queue.py           # Background jobs, progress, cancellation, VRAM hook
 │   │   └── workflows/         # Editable ComfyUI API-format templates
 │   ├── llm/                   # LM Studio client, prompts and background worker
-│   ├── repos/                 # Federated Asset Hub providers and local index
+│   ├── repos/                 # Asset Hub providers, GitHub tree and URL importers
+│   │   ├── loc.py             # Library of Congress photos
+│   │   ├── met.py             # The Met Open Access
+│   │   ├── internet_archive.py # Internet Archive image search
+│   │   ├── smithsonian.py     # Smithsonian Open Access (API key)
+│   │   ├── github_repo.py     # GitHub tree listing and raw downloads
+│   │   └── direct_url.py      # Direct image URL import with size and type checks
 │   ├── state/                 # Shared history, session, dirty state and autosave
 │   └── ui/                    # Canvas, rail/drawer shell, inspector, panels, settings
 ├── tests/
@@ -313,7 +372,7 @@ frame-atelier/
 │   ├── test_lmstudio.py       # LM Studio API parsing, streaming and unload
 │   ├── test_model.py          # Schema, migration, packaging, history, autosave
 │   ├── test_render.py         # Cache, blend modes, effects, presets, FFmpeg
-│   └── test_repos.py          # Asset Hub providers, timeouts, dedupe, local index
+│   └── test_repos.py          # Asset Hub providers, importers, timeouts, dedupe
 ├── tools/
 │   └── make_demo_assets.py    # Deterministic generator for Stormglass Station plates
 ├── Stormglass.frame.json      # Reference v1 project file
